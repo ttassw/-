@@ -131,27 +131,29 @@ export function ImageViewerOverlay({
         }}
         ref={frameRef}
       >
-        <img
-          alt={viewer.title}
-          className={`image-viewer-overlay__image${zoom > 1 ? ' image-viewer-overlay__image--zoomed' : ''}`}
-          onPointerDown={(event) => {
-            if (zoom <= 1) {
-              return
-            }
+        <div className="image-viewer-overlay__stage">
+          <img
+            alt={viewer.title}
+            className={`image-viewer-overlay__image${zoom > 1 ? ' image-viewer-overlay__image--zoomed' : ''}`}
+            onPointerDown={(event) => {
+              if (zoom <= 1) {
+                return
+              }
 
-            draggingRef.current = {
-              x: event.clientX,
-              y: event.clientY,
-              originX: offset.x,
-              originY: offset.y,
-            }
-          }}
-          draggable={false}
-          src={viewer.src}
-          style={{
-            transform: `translate(-50%, -50%) translate(${offset.x}px, ${offset.y}px) scale(${zoom})`,
-          }}
-        />
+              draggingRef.current = {
+                x: event.clientX,
+                y: event.clientY,
+                originX: offset.x,
+                originY: offset.y,
+              }
+            }}
+            draggable={false}
+            src={viewer.src}
+            style={{
+              transform: `translate(${offset.x}px, ${offset.y}px) scale(${zoom})`,
+            }}
+          />
+        </div>
       </div>
     </div>
   )

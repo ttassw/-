@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { memo, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { Handle, Position, type NodeProps } from 'reactflow'
+import { useVerifyNodeRenderDuringDrag } from './dragRenderVerification'
 
 const groupFillOptions = [
   '#dfe5ea',
@@ -36,12 +37,13 @@ function hexToRgba(value: string, alpha: number) {
   return `rgba(${red}, ${green}, ${blue}, ${alpha})`
 }
 
-export function GroupFrameNode({ data, selected }: NodeProps<GroupFrameNodeData>) {
+function GroupFrameNodeComponent({ id, data, selected }: NodeProps<GroupFrameNodeData>) {
   const isComposingRef = useRef(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const [isEditing, setIsEditing] = useState(false)
   const [draftTitle, setDraftTitle] = useState(data.title)
   const [isPaletteVisible, setIsPaletteVisible] = useState(false)
+  useVerifyNodeRenderDuringDrag(id, 'GroupFrameNode')
 
   useEffect(() => {
     if (!isPaletteVisible) {
@@ -113,10 +115,10 @@ export function GroupFrameNode({ data, selected }: NodeProps<GroupFrameNodeData>
   const fill = data.fill ?? '#dfe5ea'
   const colorStyle = {
     '--group-fill': fill,
-    '--group-fill-bg': hexToRgba(fill, 0.26),
-    '--group-fill-strong': hexToRgba(fill, 0.96),
-    '--group-fill-soft': hexToRgba(fill, 0.82),
-    '--group-fill-border': hexToRgba(fill, 0.54),
+    '--group-fill-bg': hexToRgba(fill, 0.9),
+    '--group-fill-strong': hexToRgba(fill, 0.98),
+    '--group-fill-soft': hexToRgba(fill, 0.97),
+    '--group-fill-border': hexToRgba(fill, 0.28),
   } as CSSProperties
 
   return (
@@ -215,7 +217,7 @@ export function GroupFrameNode({ data, selected }: NodeProps<GroupFrameNodeData>
           style={colorStyle}
           type="button"
         >
-          色
+          调色
         </button>
       ) : null}
 
@@ -240,3 +242,21 @@ export function GroupFrameNode({ data, selected }: NodeProps<GroupFrameNodeData>
     </div>
   )
 }
+
+function areGroupFrameNodePropsEqual(
+  prev: NodeProps<GroupFrameNodeData>,
+  next: NodeProps<GroupFrameNodeData>,
+) {
+  return (
+    prev.id === next.id &&
+    prev.selected === next.selected &&
+    prev.data.title === next.data.title &&
+    prev.data.fill === next.data.fill &&
+    prev.data.collapsed === next.data.collapsed &&
+    prev.data.expandedWidth === next.data.expandedWidth &&
+    prev.data.expandedHeight === next.data.expandedHeight &&
+    prev.data.readOnly === next.data.readOnly
+  )
+}
+
+export const GroupFrameNode = memo(GroupFrameNodeComponent, areGroupFrameNodePropsEqual)

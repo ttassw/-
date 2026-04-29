@@ -1,6 +1,6 @@
 ﻿import { toPng } from 'html-to-image'
 import { nanoid } from 'nanoid'
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import ReactFlow, {
   addEdge,
@@ -10,7 +10,8 @@ import ReactFlow, {
   Background,
   BackgroundVariant,
   Controls,
-  MarkerType,
+  getNodesBounds,
+  getViewportForBounds,
   ReactFlowProvider,
   SelectionMode,
   type Connection,
@@ -25,10 +26,11 @@ import ReactFlow, {
   useReactFlow,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
-import { EditableTextNode, type EditableTextNodeData, type NodeTone } from '../components/EditableTextNode'
-import { GroupFrameNode, type GroupFrameNodeData } from '../components/GroupFrameNode'
-import { ImageNode, type ImageNodeData, type ImageToolMode } from '../components/ImageNode'
-import { BoardReferenceNode, type BoardReferenceNodeData } from '../components/BoardReferenceNode'
+import { type AudioNodeData } from '../components/AudioNode'
+import { type EditableTextNodeData, type NodeTone } from '../components/EditableTextNode'
+import { type GroupFrameNodeData } from '../components/GroupFrameNode'
+import { type ImageNodeData, type ImageToolMode } from '../components/ImageNode'
+import { type BoardReferenceNodeData } from '../components/BoardReferenceNode'
 import {
   BoardViewerOverlay,
   ImageViewerOverlay,
@@ -37,16 +39,74 @@ import {
   VideoViewerOverlay,
   type BoardViewerState,
 } from '../components/MediaViewerOverlays'
-import { VideoNode, type VideoNodeData } from '../components/VideoNode'
+import {
+  createMediaRuntimeStore,
+  MediaRuntimeStoreProvider,
+  type MediaPerformancePhase,
+} from '../components/mediaRuntimeStore'
+import {
+  createNodeVisualInteractionStore,
+  NodeVisualInteractionStoreProvider,
+} from '../components/nodeVisualInteractionStore'
+import {
+  beginDragRenderVerification,
+  beginPanRenderVerification,
+  clearPanRenderVerification,
+  clearDragRenderVerification,
+  setPanRenderVerificationPhase,
+  updatePanRenderVerification,
+  updateDragRenderVerification,
+} from '../components/dragRenderVerification'
+import {
+  recordCanvasInteractionPhaseDiagnostic,
+  recordCanvasPerformanceDiagnostic,
+  recordCanvasVisibilityDiagnostic,
+} from '../components/canvasPerformanceDiagnostics'
+import {
+  flowDefaultEdgeOptions,
+  flowEdgeTypes,
+  flowNodeTypes,
+  flowProOptions,
+} from '../components/flowReactConfig'
+import { type VideoNodeData } from '../components/VideoNode'
 import {
   createImageAssetFromDataUrl,
   createImageAssetFromFile,
   exportImageAssetBundle,
   getImageAssets,
   importImageAssetBundle,
-  type ImageAssetVariant,
   type StoredImageAssetRecord,
 } from '../lib/imageAssetStorage'
+import {
+  buildAttachedAudioNode,
+  buildAttachedImageNode,
+  buildAttachedVideoNode,
+  fitAudioNodeSize,
+  fitImageNodeSize,
+  fitVideoNodeSize,
+  toStoredAudioNode,
+  toStoredImageNode,
+  toStoredVideoNode,
+} from '../lib/mediaNodeBuilders'
+import {
+  initializeProjectDirectory,
+  loadProjectFromDirectory,
+  migrateLegacyProjectToDirectory,
+  parseLegacyProjectFile,
+  saveProjectToDirectory,
+} from '../lib/projectDirectoryStorage'
+import {
+  getFlowDocument,
+  initFlowDocumentRuntime,
+  markFlowDocumentSaved,
+  setFlowDocument,
+  type DirectoryRuntimeState,
+  type FlowDocumentRuntime,
+  type ProjectRuntimeMode,
+} from '../lib/flowDocumentRuntime'
+import {
+  WHITEBOARD_PROJECT_MANIFEST_FILENAME,
+} from '../lib/projectManifestStorage'
 import {
   createVideoAssetFromFile,
   exportVideoAssetBundle,
@@ -66,26 +126,44 @@ import {
   type AnytypeSpace,
 } from '../lib/anytypeBridgeClient'
 import {
+  cloneMiniMaxVoice,
+  designMiniMaxVoice,
+  generateMiniMaxImage,
+  generateMiniMaxText,
+  generateMiniMaxVideo,
+  getMiniMaxBridgeBaseUrl,
+  getMiniMaxStatus,
+  synthesizeMiniMaxSpeech,
+  type MiniMaxBridgeStatus,
+} from '../lib/minimaxBridgeClient'
+import {
   readAnytypeFlowBinding,
   writeAnytypeFlowBinding,
   type AnytypeFlowBinding,
 } from '../lib/anytypeSyncStorage'
 import {
+  type StoredAudioNodeData,
+  buildFlowProjectSnapshot,
   createFlowDocument,
   createFlowFolder,
   deleteFlowDocument,
   deleteFlowFolder,
+  getDefaultFlowDocument,
   listFlowDocuments,
   listFlowFolders,
   parseFlowDocumentInput,
+  readCurrentFlowProjectSnapshot,
   readFlowDocument,
   renameFlowFolder,
+  sanitizeStoredNodeHierarchy,
   setFlowFolder,
   setFlowOrders,
   setFlowPinned,
+  writeCurrentFlowProjectSnapshot,
   writeFlowDocument,
   type StoredFlowDocument,
   type StoredFlowFolder,
+  type StoredFlowProjectSnapshot,
   type StoredEditableNodeData,
   type StoredFlowSummary,
   type StoredBoardNodeData,
@@ -96,15 +174,19 @@ import {
   type StoredVideoNodeData,
 } from '../lib/flowStorage'
 import {
+  deleteProjectFileHandle,
   deleteWorkspaceDirectoryHandle,
-  deleteLocalFlowFileHandle,
-  getLocalFlowFileHandle,
+  getProjectFileHandle,
+  getRecentProjectDirectoryHandle,
+  getRecentProjectFileHandle,
   getWorkspaceDirectoryHandle,
-  setLocalFlowFileHandle,
+  setProjectFileHandle,
+  setRecentProjectDirectoryHandle,
+  setRecentProjectFileHandle,
   setWorkspaceDirectoryHandle,
 } from '../lib/localFileHandleStorage'
+import { stripHtml } from '../runtime/utils'
 
-const defaultQueryId = 'character-design-map'
 const maxHistorySteps = 50
 const defaultNodeWidth = 280
 const defaultNodeHeight = 150
@@ -126,12 +208,36 @@ const groupFrameZIndex = 1
 const groupedEdgeZIndex = 1200
 const groupedChildZIndex = 2000
 const nodeCreationGap = 88
+const emptyFlowDocument: StoredFlowDocument = {
+  id: '',
+  title: '',
+  updatedAt: new Date(0).toISOString(),
+  canvasColor: 'mist',
+  nodes: [],
+  edges: [],
+  viewport: { x: 0, y: 0, zoom: 1 },
+}
 const nodeConnectionSnapPadding = 72
 const groupPaddingX = 28
 const groupPaddingTop = 108
 const groupPaddingBottom = 28
 const videoPreviewConcurrencyLimit = 2
 const boardDragMimeType = 'application/x-role-flow-board'
+const viewportCullBufferMinPx = 640
+const viewportCullBufferMaxPx = 1800
+const viewportCullBufferRatio = 1.4
+const viewportCullRetainBufferMinPx = 960
+const viewportCullRetainBufferMaxPx = 2400
+const viewportCullRetainBufferRatio = 1.9
+const interactionVisibilityBufferMinPx = 480
+const interactionVisibilityBufferMaxPx = 1280
+const interactionVisibilityBufferRatio = 1.1
+const interactionRenderShellBufferMinPx = 1200
+const interactionRenderShellBufferMaxPx = 3200
+const interactionRenderShellBufferRatio = 2.4
+const mediaInteractionSettleDelayMs = 220
+const interactionVisualSimplificationFlag = 'role-flow:disable-interaction-visual-simplification'
+const viewportZoomInteractionEpsilon = 0.0001
 
 function getGroupCollapseAnchorXRatio(width: number, collapsed: boolean) {
   const offset = collapsed ? collapsedGroupCollapseAnchorOffsetX : expandedGroupCollapseAnchorOffsetX
@@ -145,31 +251,6 @@ function getGroupCollapseAnchorYRatio(height: number, collapsed: boolean) {
 
   return Math.min(1, Math.max(0, expandedGroupCollapseAnchorCenterY / Math.max(height, 1)))
 }
-
-const nodeTypes = {
-  editableText: EditableTextNode,
-  imageNode: ImageNode,
-  videoNode: VideoNode,
-  boardReference: BoardReferenceNode,
-  groupFrame: GroupFrameNode,
-}
-
-const defaultEdgeOptions = {
-  markerEnd: {
-    type: MarkerType.ArrowClosed,
-    color: '#434a54',
-    width: 22,
-    height: 22,
-    strokeWidth: 1.8,
-  },
-  style: {
-    stroke: '#434a54',
-    strokeWidth: 2.4,
-  },
-  type: 'default' as const,
-}
-
-const proOptions = { hideAttribution: true }
 
 const toneOptions: Array<{ tone: NodeTone; label: string; preview: string }> = [
   { tone: 'mist', label: '雾灰', preview: 'linear-gradient(180deg, rgba(255, 255, 255, 0.97), rgba(243, 244, 246, 0.95))' },
@@ -259,7 +340,51 @@ type FlowSnapshot = {
   viewport: Viewport
 }
 
-type FlowNodeData = EditableTextNodeData | ImageNodeData | VideoNodeData | BoardReferenceNodeData | GroupFrameNodeData
+type FlowNodeData = AudioNodeData | EditableTextNodeData | ImageNodeData | VideoNodeData | BoardReferenceNodeData | GroupFrameNodeData
+type ActiveImageToolState = {
+  nodeId: string
+  mode: Exclude<ImageToolMode, null>
+}
+
+type DragInteractionState = {
+  nodeIds: string[]
+  nodePositions: Record<string, XYPosition>
+}
+
+type HoverInteractionState = {
+  activeMediaNodeId: string | null
+  hoveredVideoNodeIds: string[]
+}
+
+type ConnectionInteractionState = {
+  previewTargetId: string | null
+}
+
+type InteractionState = {
+  drag: DragInteractionState | null
+}
+
+type PositionNodeChange = Extract<NodeChange, { type: 'position' }>
+
+type ViewportSize = {
+  width: number
+  height: number
+}
+
+type ViewportCullingRect = {
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+}
+
+type ViewportCullingResult<T extends StoredNodeData | FlowNodeData> = {
+  rect: ViewportCullingRect | null
+  retainRect: ViewportCullingRect | null
+  visibleNodeIds: Set<string>
+  visibleNodes: Array<Node<T>>
+  retainedNodeIds: string[]
+}
 
 type ClipboardImagePayload = {
   assetId?: string
@@ -275,6 +400,16 @@ type ClipboardVideoPayload = {
   naturalWidth: number
   naturalHeight: number
   duration: number
+  title: string
+}
+
+type ClipboardAudioPayload = {
+  audioSrc?: string
+  voiceId?: string
+  voiceOrigin?: StoredAudioNodeData['voiceOrigin']
+  description?: string
+  transcript?: string
+  duration?: number
   title: string
 }
 
@@ -312,6 +447,10 @@ function isLikelyVideoFilename(name: string) {
   return /\.(mp4|mov|webm|mkv|avi|m4v|wmv|mpeg|mpg)$/i.test(name)
 }
 
+function isLikelyImageFilename(name: string) {
+  return /\.(png|jpe?g|webp|gif|bmp|avif|svg)(?:[?#].*)?$/i.test(name)
+}
+
 function inferVideoMimeType(name: string) {
   const extension = name.split('.').pop()?.toLowerCase()
 
@@ -337,12 +476,44 @@ function inferVideoMimeType(name: string) {
   }
 }
 
+function inferImageMimeType(name: string) {
+  const extension = name.split('.').pop()?.toLowerCase()
+
+  switch (extension) {
+    case 'png':
+      return 'image/png'
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'webp':
+      return 'image/webp'
+    case 'gif':
+      return 'image/gif'
+    case 'bmp':
+      return 'image/bmp'
+    case 'avif':
+      return 'image/avif'
+    case 'svg':
+      return 'image/svg+xml'
+    default:
+      return ''
+  }
+}
+
 function isVideoFileLike(file: File | null | undefined) {
   if (!file) {
     return false
   }
 
   return file.type.startsWith('video/') || isLikelyVideoFilename(file.name)
+}
+
+function isImageFileLike(file: File | null | undefined) {
+  if (!file) {
+    return false
+  }
+
+  return file.type.startsWith('image/') || isLikelyImageFilename(file.name)
 }
 
 function getDroppedFiles(items: DataTransferItemList, files: FileList) {
@@ -368,6 +539,16 @@ function getVideoDragPayload(items: DataTransferItemList, files: FileList) {
   return []
 }
 
+function getImageDragPayload(items: DataTransferItemList, files: FileList) {
+  const directFiles = getDroppedFiles(items, files).filter((file) => isImageFileLike(file))
+
+  if (directFiles.length > 0) {
+    return directFiles
+  }
+
+  return []
+}
+
 function pickImportableVideoFiles(files: File[]) {
   const seen = new Set<string>()
 
@@ -385,6 +566,389 @@ function pickImportableVideoFiles(files: File[]) {
     seen.add(signature)
     return true
   })
+}
+
+function applyDragOverlay<T extends StoredNodeData | FlowNodeData>(
+  sourceNodes: Array<Node<T>>,
+  dragInteraction: DragInteractionState | null,
+): Array<Node<T>> {
+  if (!dragInteraction) {
+    return sourceNodes
+  }
+
+  const draggedNodeIds = dragInteraction.nodeIds
+
+  if (draggedNodeIds.length === 0) {
+    return sourceNodes
+  }
+
+  let nextNodes: Array<Node<T>> | null = null
+
+  for (const nodeId of draggedNodeIds) {
+    const nextPosition = dragInteraction.nodePositions[nodeId]
+
+    if (!nextPosition) {
+      continue
+    }
+
+    const nodeIndex = sourceNodes.findIndex((node) => node.id === nodeId)
+
+    if (nodeIndex === -1) {
+      continue
+    }
+
+    const currentNode = (nextNodes ?? sourceNodes)[nodeIndex]
+
+    if (currentNode.position.x === nextPosition.x && currentNode.position.y === nextPosition.y) {
+      continue
+    }
+
+    if (!nextNodes) {
+      nextNodes = sourceNodes.slice()
+    }
+
+    nextNodes[nodeIndex] = {
+      ...currentNode,
+      position: nextPosition,
+    }
+  }
+
+  return nextNodes ?? sourceNodes
+}
+
+function getViewportCullingBuffer(viewportSize: ViewportSize) {
+  return {
+    x: Math.max(viewportCullBufferMinPx, Math.min(viewportCullBufferMaxPx, viewportSize.width * viewportCullBufferRatio)),
+    y: Math.max(viewportCullBufferMinPx, Math.min(viewportCullBufferMaxPx, viewportSize.height * viewportCullBufferRatio)),
+  }
+}
+
+function getViewportRetainCullingBuffer(viewportSize: ViewportSize) {
+  return {
+    x: Math.max(
+      viewportCullRetainBufferMinPx,
+      Math.min(viewportCullRetainBufferMaxPx, viewportSize.width * viewportCullRetainBufferRatio),
+    ),
+    y: Math.max(
+      viewportCullRetainBufferMinPx,
+      Math.min(viewportCullRetainBufferMaxPx, viewportSize.height * viewportCullRetainBufferRatio),
+    ),
+  }
+}
+
+function getInteractionVisibilityBuffer(viewportSize: ViewportSize) {
+  return {
+    x: Math.max(
+      interactionVisibilityBufferMinPx,
+      Math.min(interactionVisibilityBufferMaxPx, viewportSize.width * interactionVisibilityBufferRatio),
+    ),
+    y: Math.max(
+      interactionVisibilityBufferMinPx,
+      Math.min(interactionVisibilityBufferMaxPx, viewportSize.height * interactionVisibilityBufferRatio),
+    ),
+  }
+}
+
+function getInteractionRenderShellBuffer(viewportSize: ViewportSize) {
+  return {
+    x: Math.max(
+      interactionRenderShellBufferMinPx,
+      Math.min(interactionRenderShellBufferMaxPx, viewportSize.width * interactionRenderShellBufferRatio),
+    ),
+    y: Math.max(
+      interactionRenderShellBufferMinPx,
+      Math.min(interactionRenderShellBufferMaxPx, viewportSize.height * interactionRenderShellBufferRatio),
+    ),
+  }
+}
+
+function areNodeIdSetsEqual(left: Set<string>, right: Set<string>) {
+  if (left.size !== right.size) {
+    return false
+  }
+
+  for (const value of left) {
+    if (!right.has(value)) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function computeViewportCullingRect(
+  viewport: Viewport,
+  viewportSize: ViewportSize,
+  buffer: { x: number; y: number },
+): ViewportCullingRect | null {
+  if (
+    viewportSize.width <= 0 ||
+    viewportSize.height <= 0 ||
+    !Number.isFinite(viewport.zoom) ||
+    viewport.zoom <= 0
+  ) {
+    return null
+  }
+
+  return {
+    minX: (-viewport.x - buffer.x) / viewport.zoom,
+    minY: (-viewport.y - buffer.y) / viewport.zoom,
+    maxX: (viewportSize.width - viewport.x + buffer.x) / viewport.zoom,
+    maxY: (viewportSize.height - viewport.y + buffer.y) / viewport.zoom,
+  }
+}
+
+function computeViewportCulling<T extends StoredNodeData | FlowNodeData>({
+  nodes,
+  viewport,
+  viewportSize,
+  forcedVisibleNodeIds,
+  buffer,
+  retainedVisibleNodeIds,
+  retainBuffer,
+}: {
+  nodes: Array<Node<T>>
+  viewport: Viewport
+  viewportSize: ViewportSize
+  forcedVisibleNodeIds?: Set<string>
+  buffer?: { x: number; y: number }
+  retainedVisibleNodeIds?: Set<string>
+  retainBuffer?: { x: number; y: number }
+}): ViewportCullingResult<T> {
+  const rect = computeViewportCullingRect(viewport, viewportSize, buffer ?? getViewportCullingBuffer(viewportSize))
+  const retainRect = computeViewportCullingRect(
+    viewport,
+    viewportSize,
+    retainBuffer ?? getViewportRetainCullingBuffer(viewportSize),
+  )
+
+  if (!rect) {
+    return {
+      rect: null,
+      retainRect: null,
+      visibleNodeIds: new Set(nodes.filter((node) => !node.hidden).map((node) => node.id)),
+      visibleNodes: nodes.filter((node) => !node.hidden),
+      retainedNodeIds: [],
+    }
+  }
+
+  const nodeMap = new Map(nodes.map((node) => [node.id, node] as const))
+  const visibleNodes: Array<Node<T>> = []
+  const visibleNodeIds = new Set<string>()
+  const retainedNodeIds: string[] = []
+
+  function includeAncestorNodes(node: Node<T>) {
+    let currentParentId = node.parentNode
+
+    while (currentParentId) {
+      const parentNode = nodeMap.get(currentParentId)
+
+      if (!parentNode || parentNode.hidden || visibleNodeIds.has(parentNode.id)) {
+        break
+      }
+
+      visibleNodeIds.add(parentNode.id)
+      currentParentId = parentNode.parentNode
+    }
+  }
+
+  for (const node of nodes) {
+    if (node.hidden) {
+      continue
+    }
+
+    if (forcedVisibleNodeIds?.has(node.id)) {
+      visibleNodes.push(node)
+      visibleNodeIds.add(node.id)
+      continue
+    }
+
+    const absolutePosition = getNodeAbsolutePosition(node, nodeMap)
+    const size = getNodeSize(node)
+    const right = absolutePosition.x + size.width
+    const bottom = absolutePosition.y + size.height
+    const intersects =
+      right >= rect.minX &&
+      absolutePosition.x <= rect.maxX &&
+      bottom >= rect.minY &&
+      absolutePosition.y <= rect.maxY
+    const intersectsRetainRect =
+      !intersects &&
+      !!retainRect &&
+      retainedVisibleNodeIds?.has(node.id) === true &&
+      right >= retainRect.minX &&
+      absolutePosition.x <= retainRect.maxX &&
+      bottom >= retainRect.minY &&
+      absolutePosition.y <= retainRect.maxY
+
+    if (!intersects && !intersectsRetainRect) {
+      continue
+    }
+
+    visibleNodes.push(node)
+    visibleNodeIds.add(node.id)
+
+    if (intersectsRetainRect) {
+      retainedNodeIds.push(node.id)
+    }
+  }
+
+  if (visibleNodeIds.size > 0) {
+    for (const node of visibleNodes) {
+      includeAncestorNodes(node)
+    }
+  }
+
+  const orderedVisibleNodes =
+    visibleNodeIds.size === visibleNodes.length
+      ? visibleNodes
+      : nodes.filter((node) => visibleNodeIds.has(node.id))
+
+  return {
+    rect,
+    retainRect,
+    visibleNodeIds,
+    visibleNodes: orderedVisibleNodes,
+    retainedNodeIds,
+  }
+}
+
+function computeInteractionVisibleNodeIds<T extends StoredNodeData | FlowNodeData>({
+  nodes,
+  viewport,
+  viewportSize,
+  forcedVisibleNodeIds,
+}: {
+  nodes: Array<Node<T>>
+  viewport: Viewport
+  viewportSize: ViewportSize
+  forcedVisibleNodeIds?: Set<string>
+}) {
+  return computeViewportCulling({
+    nodes,
+    viewport,
+    viewportSize,
+    forcedVisibleNodeIds,
+    buffer: getInteractionVisibilityBuffer(viewportSize),
+  }).visibleNodeIds
+}
+
+function computeRuntimeVisibleNodeIds<T extends StoredNodeData | FlowNodeData>({
+  nodes,
+  viewport,
+  viewportSize,
+  forcedVisibleNodeIds,
+}: {
+  nodes: Array<Node<T>>
+  viewport: Viewport
+  viewportSize: ViewportSize
+  forcedVisibleNodeIds?: Set<string>
+}) {
+  if (
+    viewportSize.width <= 0 ||
+    viewportSize.height <= 0 ||
+    !Number.isFinite(viewport.zoom) ||
+    viewport.zoom <= 0
+  ) {
+    return new Set<string>()
+  }
+
+  const minX = -viewport.x / viewport.zoom
+  const minY = -viewport.y / viewport.zoom
+  const maxX = (viewportSize.width - viewport.x) / viewport.zoom
+  const maxY = (viewportSize.height - viewport.y) / viewport.zoom
+  const nodeMap = new Map(nodes.map((node) => [node.id, node] as const))
+  const visibleNodeIds = new Set<string>()
+
+  for (const node of nodes) {
+    if (node.hidden) {
+      continue
+    }
+
+    if (forcedVisibleNodeIds?.has(node.id)) {
+      visibleNodeIds.add(node.id)
+      continue
+    }
+
+    const absolutePosition = getNodeAbsolutePosition(node, nodeMap)
+    const size = getNodeSize(node)
+    const right = absolutePosition.x + size.width
+    const bottom = absolutePosition.y + size.height
+
+    if (
+      right >= minX &&
+      absolutePosition.x <= maxX &&
+      bottom >= minY &&
+      absolutePosition.y <= maxY
+    ) {
+      visibleNodeIds.add(node.id)
+    }
+  }
+
+  return visibleNodeIds
+}
+
+function pickImportableImageFiles(files: File[]) {
+  const seen = new Set<string>()
+
+  return files.filter((file) => {
+    if (!isImageFileLike(file)) {
+      return false
+    }
+
+    const signature = `${file.name}:${file.size}:${file.lastModified}`
+
+    if (seen.has(signature)) {
+      return false
+    }
+
+    seen.add(signature)
+    return true
+  })
+}
+
+function isLikelyImageUrl(value: string) {
+  return /^data:image\//i.test(value) || /^https?:\/\//i.test(value) || isLikelyImageFilename(value)
+}
+
+function extractImageUrlsFromHtml(html: string) {
+  if (typeof DOMParser === 'undefined' || !html.trim()) {
+    return [] as string[]
+  }
+
+  const document = new DOMParser().parseFromString(html, 'text/html')
+  return Array.from(document.images)
+    .map((image) => image.currentSrc || image.src)
+    .filter((src): src is string => typeof src === 'string' && src.trim().length > 0)
+}
+
+function getDraggedImageUrls(dataTransfer: DataTransfer) {
+  const sources = new Set<string>()
+  const uriList = dataTransfer.getData('text/uri-list')
+  const plainText = dataTransfer.getData('text/plain')
+  const html = dataTransfer.getData('text/html')
+
+  for (const line of uriList.split(/\r?\n/)) {
+    const trimmed = line.trim()
+
+    if (!trimmed || trimmed.startsWith('#') || !isLikelyImageUrl(trimmed)) {
+      continue
+    }
+
+    sources.add(trimmed)
+  }
+
+  if (plainText.trim() && isLikelyImageUrl(plainText.trim())) {
+    sources.add(plainText.trim())
+  }
+
+  for (const src of extractImageUrlsFromHtml(html)) {
+    if (isLikelyImageUrl(src)) {
+      sources.add(src)
+    }
+  }
+
+  return Array.from(sources)
 }
 
 const videoFileAccept = '.mp4,.mov,.webm,.mkv,.avi,.m4v,.wmv,.mpeg,.mpg,video/*'
@@ -431,23 +995,33 @@ type FilePickerWindow = Window & {
 }
 
 type LocalFileActionHandle = {
+  createBlankProject: () => void | Promise<void>
   open: () => void | Promise<void>
+  exportBoard: () => void | Promise<void>
+  importBoard: () => void | Promise<void>
   importVideo: () => void | Promise<void>
   save: () => void | Promise<void>
+  saveIfLinked: () => void | Promise<void>
   saveAs: () => void | Promise<void>
   chooseDirectory: () => void | Promise<void>
+  openRecentProject: (projectId: string, lastFlowId?: string) => void | Promise<void>
 }
-
-type LinkedFileSource = 'linked' | 'workspace' | 'picker' | null
 
 type RecentLocalFileEntry = {
-  flowId: string
+  projectId: string
   fileName: string
   updatedAt: string
+  lastFlowId?: string
 }
 
-const recentLocalFilesStorageKey = 'role-flow:recent-local-files'
-const mediaNodeHeaderHeight = 42
+type PersistedProjectInfo = {
+  id: string
+  title: string
+}
+
+const recentLocalFilesStorageKey = 'role-flow:recent-local-projects'
+const projectInfoStorageKey = 'role-flow:project-info'
+const reservedBoardIds = new Set(['project-info'])
 
 function isTypingTarget(target: EventTarget | null) {
   return (
@@ -474,10 +1048,15 @@ function readRecentLocalFiles() {
       (entry): entry is RecentLocalFileEntry =>
         !!entry &&
         typeof entry === 'object' &&
-        typeof (entry as RecentLocalFileEntry).flowId === 'string' &&
+        typeof ((entry as RecentLocalFileEntry).projectId ?? (entry as { flowId?: string }).flowId) === 'string' &&
         typeof (entry as RecentLocalFileEntry).fileName === 'string' &&
         typeof (entry as RecentLocalFileEntry).updatedAt === 'string',
-    )
+    ).map((entry) => ({
+      projectId: entry.projectId ?? (entry as { flowId?: string }).flowId ?? 'local-project',
+      fileName: entry.fileName,
+      updatedAt: entry.updatedAt,
+      lastFlowId: entry.lastFlowId,
+    }))
   } catch {
     return []
   }
@@ -492,106 +1071,98 @@ function writeRecentLocalFiles(entries: RecentLocalFileEntry[]) {
 }
 
 function upsertRecentLocalFile(entry: RecentLocalFileEntry) {
-  const deduped = readRecentLocalFiles().filter((item) => item.flowId !== entry.flowId && item.fileName !== entry.fileName)
+  const deduped = readRecentLocalFiles().filter((item) => item.projectId !== entry.projectId && item.fileName !== entry.fileName)
   writeRecentLocalFiles([entry, ...deduped])
   return [entry, ...deduped].slice(0, 8)
 }
 
-function fitImageNodeSize(naturalWidth: number, naturalHeight: number) {
-  if (!naturalWidth || !naturalHeight) {
-    return { width: defaultImageNodeWidth, height: defaultImageNodeHeight }
+function readPersistedProjectInfo(): PersistedProjectInfo {
+  if (typeof window === 'undefined') {
+    return {
+      id: 'role-flow-project',
+      title: '白板项目',
+    }
   }
 
-  const aspectRatio = naturalWidth / naturalHeight
-  let width = Math.min(Math.max(naturalWidth, 220), 420)
-  let height = width / aspectRatio
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(projectInfoStorageKey) ?? 'null') as Partial<PersistedProjectInfo> | null
 
-  if (height > 320) {
-    height = 320
-    width = height * aspectRatio
-  }
-
-  if (height < 160) {
-    height = 160
-    width = height * aspectRatio
-  }
-
-  if (width > 420) {
-    width = 420
-    height = width / aspectRatio
-  }
-
-  if (width < 220) {
-    width = 220
-    height = width / aspectRatio
-  }
-
-  return {
-    width: Math.round(width),
-    height: Math.round(height + mediaNodeHeaderHeight),
+    return {
+      id: typeof parsed?.id === 'string' && parsed.id.trim().length > 0 ? parsed.id.trim() : 'role-flow-project',
+      title: typeof parsed?.title === 'string' && parsed.title.trim().length > 0 ? parsed.title.trim() : '白板项目',
+    }
+  } catch {
+    return {
+      id: 'role-flow-project',
+      title: '白板项目',
+    }
   }
 }
 
-function fitVideoNodeSize(naturalWidth: number, naturalHeight: number) {
-  if (!naturalWidth || !naturalHeight) {
-    return { width: defaultVideoNodeWidth, height: defaultVideoNodeHeight }
+function writePersistedProjectInfo(info: PersistedProjectInfo) {
+  if (typeof window === 'undefined') {
+    return
   }
 
-  const aspectRatio = naturalWidth / naturalHeight
-  let width = Math.min(Math.max(naturalWidth * 0.28, 260), 460)
-  let height = width / aspectRatio
+  window.localStorage.setItem(
+    projectInfoStorageKey,
+    JSON.stringify({
+      id: info.id.trim() || 'role-flow-project',
+      title: info.title.trim() || '白板项目',
+    }),
+  )
+}
 
-  if (height > 300) {
-    height = 300
-    width = height * aspectRatio
-  }
+function sortBoardSummariesForSidebar(summaries: StoredFlowSummary[]) {
+  return [...summaries].sort((left, right) => {
+    if (left.pinned !== right.pinned) {
+      return left.pinned ? -1 : 1
+    }
 
-  if (height < 180) {
-    height = 180
-    width = height * aspectRatio
-  }
+    if (left.order !== right.order) {
+      return left.order - right.order
+    }
 
-  if (width > 520) {
-    width = 520
-    height = width / aspectRatio
-  }
+    return left.title.localeCompare(right.title, 'zh-Hans-CN') || left.id.localeCompare(right.id)
+  })
+}
 
-  if (width < 260) {
-    width = 260
-    height = width / aspectRatio
-  }
+function filterReservedBoardSummaries(summaries: StoredFlowSummary[]) {
+  return summaries.filter((summary) => !reservedBoardIds.has(summary.id))
+}
 
+function buildBoardSummaryFromDocument(document: StoredFlowDocument, options?: {
+  order?: number
+  pinned?: boolean
+  folderId?: string
+}): StoredFlowSummary {
   return {
-    width: Math.round(width),
-    height: Math.round(height + mediaNodeHeaderHeight),
+    id: document.id,
+    title: document.title,
+    updatedAt: document.updatedAt,
+    pinned: options?.pinned ?? false,
+    order: options?.order ?? 0,
+    folderId: options?.folderId,
+    canvasColor: document.canvasColor,
+    nodeCount: document.nodes.length,
+    edgeCount: document.edges.length,
+    previewNodes: [],
   }
 }
 
-function chooseImageVariant(
-  nodeWidth: number,
-  nodeHeight: number,
-  viewportZoom: number,
-  options?: { interactive?: boolean; viewer?: boolean },
-): ImageAssetVariant {
-  if (options?.viewer) {
-    return 'full'
+function createDirectoryFolder(name: string, order: number): StoredFlowFolder {
+  return {
+    id: `folder-${nanoid(8)}`,
+    name: name.trim() || `新建文件夹 ${order + 1}`,
+    order,
   }
+}
 
-  if (options?.interactive) {
-    return 'thumb'
-  }
-
-  const longestVisibleEdge = Math.max(nodeWidth * viewportZoom, nodeHeight * viewportZoom)
-
-  if (longestVisibleEdge >= 360) {
-    return 'full'
-  }
-
-  if (longestVisibleEdge >= 120) {
-    return 'medium'
-  }
-
-  return 'thumb'
+type PortableFlowProject = {
+  format: 'role-flow-project-v1'
+  project: StoredFlowProjectSnapshot
+  assets?: StoredImageAssetRecord[]
+  videoAssets?: PortableVideoAssetRecord[]
 }
 
 function collectDocumentImageAssetIds(document: Pick<StoredFlowDocument, 'nodes'>) {
@@ -606,6 +1177,18 @@ function collectDocumentVideoAssetIds(document: Pick<StoredFlowDocument, 'nodes'
     .filter((node) => node.type === 'videoNode')
     .map((node) => (node.data as StoredVideoNodeData).assetId)
     .filter((assetId): assetId is string => typeof assetId === 'string' && assetId.trim().length > 0)
+}
+
+function collectProjectImageAssetIds(project: Pick<StoredFlowProjectSnapshot, 'boards'>) {
+  return Array.from(
+    new Set(project.boards.flatMap((board) => collectDocumentImageAssetIds(board.document))),
+  )
+}
+
+function collectProjectVideoAssetIds(project: Pick<StoredFlowProjectSnapshot, 'boards'>) {
+  return Array.from(
+    new Set(project.boards.flatMap((board) => collectDocumentVideoAssetIds(board.document))),
+  )
 }
 
 async function createClipboardImageAsset(item: DataTransferItem, index: number): Promise<ClipboardImagePayload | null> {
@@ -623,6 +1206,80 @@ async function createClipboardImageAsset(item: DataTransferItem, index: number):
     naturalWidth: asset.naturalWidth,
     naturalHeight: asset.naturalHeight,
     title: `图片 ${index + 1}.${extension}`,
+  }
+}
+
+async function createDroppedImageAsset(file: File, index: number): Promise<ClipboardImagePayload> {
+  const normalizedFile =
+    file.type.trim().length > 0
+      ? file
+      : new File([file], file.name, { type: inferImageMimeType(file.name) || 'image/png' })
+  const asset = await createImageAssetFromFile(normalizedFile, {
+    mimeType: normalizedFile.type || inferImageMimeType(file.name) || 'image/png',
+  })
+  const extension = file.name.split('.').pop() || 'image'
+
+  return {
+    assetId: asset.id,
+    naturalWidth: asset.naturalWidth,
+    naturalHeight: asset.naturalHeight,
+    title: file.name || `图片 ${index + 1}.${extension}`,
+  }
+}
+
+function buildDraggedImageTitle(url: string, index: number) {
+  if (/^data:image\//i.test(url)) {
+    const mimeTypeMatch = /^data:([^;,]+)[;,]/i.exec(url)
+    const extension = mimeTypeMatch?.[1]?.split('/').pop() || 'image'
+    return `网页图片 ${index + 1}.${extension}`
+  }
+
+  try {
+    const parsedUrl = new URL(url)
+    const fileName = decodeURIComponent(parsedUrl.pathname.split('/').pop() || '')
+    return fileName || `网页图片 ${index + 1}`
+  } catch {
+    return `网页图片 ${index + 1}`
+  }
+}
+
+async function createDraggedImageAssetFromUrl(url: string, index: number): Promise<ClipboardImagePayload> {
+  if (/^data:image\//i.test(url)) {
+    const asset = await createImageAssetFromDataUrl(url)
+
+    return {
+      assetId: asset.id,
+      naturalWidth: asset.naturalWidth,
+      naturalHeight: asset.naturalHeight,
+      title: buildDraggedImageTitle(url, index),
+    }
+  }
+
+  const response = await fetch(url, {
+    mode: 'cors',
+    credentials: 'omit',
+    cache: 'force-cache',
+  })
+
+  if (!response.ok) {
+    throw new Error('网页图片下载失败')
+  }
+
+  const blob = await response.blob()
+
+  if (!blob.type.startsWith('image/') && !isLikelyImageFilename(url)) {
+    throw new Error('拖入的网页资源不是支持的图片格式')
+  }
+
+  const asset = await createImageAssetFromFile(blob, {
+    mimeType: blob.type || inferImageMimeType(url) || 'image/png',
+  })
+
+  return {
+    assetId: asset.id,
+    naturalWidth: asset.naturalWidth,
+    naturalHeight: asset.naturalHeight,
+    title: buildDraggedImageTitle(url, index),
   }
 }
 
@@ -717,6 +1374,30 @@ function readImageNaturalSize(imageSrc: string) {
   })
 }
 
+function buildMiniMaxNodeTitle(prompt: string, fallback: string) {
+  const collapsed = prompt.replace(/\s+/g, ' ').trim()
+
+  if (!collapsed) {
+    return fallback
+  }
+
+  return collapsed.length > 40 ? `${collapsed.slice(0, 40)}…` : collapsed
+}
+
+async function fetchBridgeBlob(url: string, options?: { fallbackMimeType?: string }) {
+  const response = await fetch(url, {
+    cache: 'no-store',
+    credentials: 'omit',
+  })
+
+  if (!response.ok) {
+    throw new Error('生成资源下载失败')
+  }
+
+  const blob = await response.blob()
+  return blob.type ? blob : blob.slice(0, blob.size, options?.fallbackMimeType ?? 'application/octet-stream')
+}
+
 async function parseClipboardImage(item: DataTransferItem, index: number): Promise<ClipboardImagePayload | null> {
   const file = item.getAsFile()
 
@@ -789,6 +1470,10 @@ function isEditableNode(node: Node<StoredNodeData> | Node<FlowNodeData> | undefi
 
 function isImageNode(node: Node<StoredNodeData> | Node<FlowNodeData> | undefined | null) {
   return node?.type === 'imageNode'
+}
+
+function isAudioNode(node: Node<StoredNodeData> | Node<FlowNodeData> | undefined | null) {
+  return node?.type === 'audioNode'
 }
 
 function isVideoNode(node: Node<StoredNodeData> | Node<FlowNodeData> | undefined | null) {
@@ -912,9 +1597,40 @@ function getNodeSize(node?: Node<StoredNodeData> | Node<FlowNodeData>) {
     }
   }
 
+  if (node?.type === 'audioNode') {
+    const fittedSize = fitAudioNodeSize()
+
+    return {
+      width: fittedSize.width,
+      height: fittedSize.height,
+    }
+  }
+
   return {
     width: node?.width ?? (typeof node?.style?.width === 'number' ? node.style.width : defaultNodeWidth),
     height: node?.height ?? (typeof node?.style?.height === 'number' ? node.style.height : defaultNodeHeight),
+  }
+}
+
+function createStoredAudioNodeData(
+  title = '音频节点',
+  options?: {
+    audioSrc?: string
+    voiceId?: string
+    voiceOrigin?: StoredAudioNodeData['voiceOrigin']
+    description?: string
+    transcript?: string
+    duration?: number
+  },
+): StoredAudioNodeData {
+  return {
+    title,
+    audioSrc: options?.audioSrc,
+    voiceId: options?.voiceId,
+    voiceOrigin: options?.voiceOrigin,
+    description: options?.description,
+    transcript: options?.transcript,
+    duration: options?.duration,
   }
 }
 
@@ -1180,25 +1896,214 @@ function getChildNodePlacement({
   }
 }
 
+function getNodeDepth(node: Node<StoredNodeData> | Node<FlowNodeData>, nodeMap: Map<string, Node<StoredNodeData> | Node<FlowNodeData>>) {
+  let depth = 0
+  let currentParentId = node.parentNode
+
+  while (currentParentId) {
+    const parentNode = nodeMap.get(currentParentId)
+
+    if (!parentNode) {
+      break
+    }
+
+    depth += 1
+    currentParentId = parentNode.parentNode
+  }
+
+  return depth
+}
+
+function fitGroupsAroundChildren(
+  sourceNodes: Array<Node<StoredNodeData> | Node<FlowNodeData>>,
+  groupIds: Iterable<string>,
+) {
+  const requestedGroupIds = Array.from(new Set([...groupIds]))
+
+  if (requestedGroupIds.length === 0) {
+    return sourceNodes.map((node) => ({ ...node }))
+  }
+
+  const nextNodes = sourceNodes.map((node) => ({ ...node }))
+  const requestedGroupIdSet = new Set(requestedGroupIds)
+  const nodeMap = new Map(nextNodes.map((node) => [node.id, node]))
+  const sortableGroups = requestedGroupIds
+    .map((groupId) => nodeMap.get(groupId))
+    .filter((node): node is Node<StoredNodeData> | Node<FlowNodeData> => !!node && isGroupNode(node))
+    .sort((left, right) => getNodeDepth(right, nodeMap) - getNodeDepth(left, nodeMap))
+
+  for (const groupNode of sortableGroups) {
+    const directChildren = nextNodes.filter((node) => node.parentNode === groupNode.id)
+
+    if (directChildren.length === 0) {
+      continue
+    }
+
+    const refreshedNodeMap = new Map(nextNodes.map((node) => [node.id, node]))
+    const parentNode = groupNode.parentNode ? refreshedNodeMap.get(groupNode.parentNode) ?? null : null
+    const parentAbsolutePosition = parentNode ? getAbsoluteNodePosition(parentNode, refreshedNodeMap) : { x: 0, y: 0 }
+    const absoluteChildren = directChildren.map((node) => ({
+      node,
+      absolutePosition: getAbsoluteNodePosition(node, refreshedNodeMap),
+      size: getNodeSize(node),
+    }))
+    const bounds = absoluteChildren.reduce(
+      (accumulator, entry) => ({
+        minX: Math.min(accumulator.minX, entry.absolutePosition.x),
+        minY: Math.min(accumulator.minY, entry.absolutePosition.y),
+        maxX: Math.max(accumulator.maxX, entry.absolutePosition.x + entry.size.width),
+        maxY: Math.max(accumulator.maxY, entry.absolutePosition.y + entry.size.height),
+      }),
+      {
+        minX: Number.POSITIVE_INFINITY,
+        minY: Number.POSITIVE_INFINITY,
+        maxX: Number.NEGATIVE_INFINITY,
+        maxY: Number.NEGATIVE_INFINITY,
+      },
+    )
+
+    const nextGroupAbsolutePosition = {
+      x: bounds.minX - groupPaddingX,
+      y: bounds.minY - groupPaddingTop,
+    }
+    const nextGroupWidth = Math.max(220, bounds.maxX - bounds.minX + groupPaddingX * 2)
+    const nextGroupHeight = Math.max(180, bounds.maxY - bounds.minY + groupPaddingTop + groupPaddingBottom)
+    const nextGroupPosition = {
+      x: nextGroupAbsolutePosition.x - parentAbsolutePosition.x,
+      y: nextGroupAbsolutePosition.y - parentAbsolutePosition.y,
+    }
+
+    for (let index = 0; index < nextNodes.length; index += 1) {
+      const currentNode = nextNodes[index]
+
+      if (currentNode.id === groupNode.id && isGroupNode(currentNode)) {
+        const currentGroupData = currentNode.data as StoredGroupNodeData | GroupFrameNodeData
+        const isCollapsed = !!currentGroupData.collapsed
+
+        nextNodes[index] = {
+          ...currentNode,
+          position: nextGroupPosition,
+          style: {
+            ...currentNode.style,
+            width: isCollapsed
+              ? (typeof currentNode.style?.width === 'number' ? currentNode.style.width : currentNode.width ?? defaultGroupWidth)
+              : nextGroupWidth,
+            height: isCollapsed
+              ? (typeof currentNode.style?.height === 'number' ? currentNode.style.height : currentNode.height ?? defaultGroupHeight)
+              : nextGroupHeight,
+          },
+          data: {
+            ...currentGroupData,
+            expandedWidth: nextGroupWidth,
+            expandedHeight: nextGroupHeight,
+          },
+        }
+        continue
+      }
+
+      if (currentNode.parentNode === groupNode.id) {
+        const currentAbsolutePosition = getAbsoluteNodePosition(currentNode, refreshedNodeMap)
+        nextNodes[index] = {
+          ...currentNode,
+          position: {
+            x: currentAbsolutePosition.x - nextGroupAbsolutePosition.x,
+            y: currentAbsolutePosition.y - nextGroupAbsolutePosition.y,
+          },
+        }
+      }
+    }
+
+    if (requestedGroupIdSet.has(groupNode.parentNode ?? '')) {
+      nodeMap.clear()
+      nextNodes.forEach((node) => {
+        nodeMap.set(node.id, node)
+      })
+    }
+  }
+
+  return nextNodes
+}
+
+function getDropTargetGroupForNode({
+  draggedNode,
+  allNodes,
+}: {
+  draggedNode: Node<StoredNodeData> | Node<FlowNodeData>
+  allNodes: Array<Node<StoredNodeData> | Node<FlowNodeData>>
+}) {
+  if (isGroupNode(draggedNode)) {
+    return null
+  }
+
+  const nodeMap = new Map(allNodes.map((node) => [node.id, node]))
+  const draggedAbsolutePosition = getAbsoluteNodePosition(draggedNode, nodeMap)
+  const draggedSize = getNodeSize(draggedNode)
+  const centerX = draggedAbsolutePosition.x + draggedSize.width / 2
+  const centerY = draggedAbsolutePosition.y + draggedSize.height / 2
+  const blockedGroupIds = collectDescendantNodeIds([draggedNode.id], allNodes)
+  let bestMatch: { node: Node<StoredNodeData> | Node<FlowNodeData>; area: number } | null = null
+
+  for (const candidate of allNodes) {
+    if (!isGroupNode(candidate) || blockedGroupIds.has(candidate.id) || isCollapsedGroupNode(candidate)) {
+      continue
+    }
+
+    const candidateAbsolutePosition = getAbsoluteNodePosition(candidate, nodeMap)
+    const candidateSize = getNodeSize(candidate)
+    const left = candidateAbsolutePosition.x + 18
+    const right = candidateAbsolutePosition.x + candidateSize.width - 18
+    const top = candidateAbsolutePosition.y + groupPaddingTop
+    const bottom = candidateAbsolutePosition.y + candidateSize.height - 18
+
+    if (centerX < left || centerX > right || centerY < top || centerY > bottom) {
+      continue
+    }
+
+    const area = candidateSize.width * candidateSize.height
+
+    if (!bestMatch || area < bestMatch.area) {
+      bestMatch = {
+        node: candidate,
+        area,
+      }
+    }
+  }
+
+  return bestMatch?.node ?? null
+}
+
 function FlowEditor({
   flowId,
   isEmbedMode,
   isReadonly,
+  projectRuntimeMode,
   boardSummaries,
+  flowFolders,
+  onProjectSnapshotReplace,
+  onDirectoryRuntimeLoad,
+  onNavigateToBoard,
   onDocumentPersist,
   onLocalFileStateChange,
   onFileActionHandleChange,
+  onCreateBoardRequest,
 }: {
-  flowId: string
+  flowId: string | null
   isEmbedMode: boolean
   isReadonly: boolean
+  projectRuntimeMode: ProjectRuntimeMode
   boardSummaries: StoredFlowSummary[]
+  flowFolders: StoredFlowFolder[]
+  onProjectSnapshotReplace?: (snapshot: StoredFlowProjectSnapshot) => void
+  onDirectoryRuntimeLoad?: (state: DirectoryRuntimeState) => void
+  onNavigateToBoard?: (nextFlowId: string | null, replace?: boolean) => void
   onDocumentPersist?: (document: StoredFlowDocument) => void
-  onLocalFileStateChange?: (state: { flowId: string; fileName: string }) => void
+  onLocalFileStateChange?: (state: { projectId: string; fileName: string; lastFlowId?: string }) => void
   onFileActionHandleChange?: (handle: LocalFileActionHandle | null) => void
+  onCreateBoardRequest?: () => void
 }) {
   const canvasRef = useRef<HTMLDivElement>(null)
-  const localFileInputRef = useRef<HTMLInputElement>(null)
+  const projectFileInputRef = useRef<HTMLInputElement>(null)
+  const boardFileInputRef = useRef<HTMLInputElement>(null)
   const videoFileInputRef = useRef<HTMLInputElement>(null)
   const canvasPaletteRef = useRef<HTMLDivElement>(null)
   const tonePaletteRef = useRef<HTMLDivElement>(null)
@@ -1208,71 +2113,262 @@ function FlowEditor({
   const connectStartRef = useRef<{ nodeId: string; handleType?: string | null; handleId?: string | null } | null>(null)
   const edgeToolbarClickAnchorRef = useRef<{ edgeId: string; flowPosition: XYPosition } | null>(null)
   const autosaveTimerRef = useRef<number | null>(null)
+  const mediaPerformanceSettleTimerRef = useRef<number | null>(null)
+  const mediaViewportMoveEndTimerRef = useRef<number | null>(null)
+  const mediaPerformanceFlagsRef = useRef({ dragging: false, viewportMoving: false })
+  const viewportZoomInteractionRef = useRef(false)
+  const exactVisibleNodeIdsRef = useRef<Set<string>>(new Set())
+  const coarseVisibleNodeIdsRef = useRef<Set<string>>(new Set())
+  const renderMountedNodeIdsRef = useRef<Set<string>>(new Set())
+  const runtimeVisibleNodeIdsRef = useRef<Set<string>>(new Set())
+  const renderedNodeIdsDebugRef = useRef<string[]>([])
+  const renderedEdgeIdsDebugRef = useRef<string[]>([])
+  const retainedRenderNodeIdsRef = useRef<Set<string>>(new Set())
   const recentCanvasDropRef = useRef<{ signature: string; timestamp: number } | null>(null)
   const hasInitializedRef = useRef(false)
   const hasUnsavedChangesRef = useRef(false)
   const migratingLegacyImageNodeIdsRef = useRef<Set<string>>(new Set())
+  const autoCreatedWorkspaceFileRef = useRef<string | null>(null)
   const reactFlow = useReactFlow()
-  const initialDocument = useMemo(() => readFlowDocument(flowId), [flowId])
+  const nodeTypesRef = useRef(flowNodeTypes)
+  const edgeTypesRef = useRef(flowEdgeTypes)
+  const defaultEdgeOptionsRef = useRef(flowDefaultEdgeOptions)
+  const proOptionsRef = useRef(flowProOptions)
+  const initialProjectInfo = useMemo(() => readPersistedProjectInfo(), [])
+  const hasActiveBoard = typeof flowId === 'string' && flowId.trim().length > 0
+  const activeFlowId = flowId ?? ''
+  const initialDocument = useMemo(() => {
+    if (!hasActiveBoard) {
+      return emptyFlowDocument
+    }
+
+    return getFlowDocument(activeFlowId) ?? emptyFlowDocument
+  }, [activeFlowId, hasActiveBoard])
+  const interactionStateRef = useRef<InteractionState>({ drag: null })
+  const mediaRuntimeStoreRef = useRef(createMediaRuntimeStore())
+  const nodeVisualInteractionStoreRef = useRef(createNodeVisualInteractionStore())
   const [boardTitle, setBoardTitle] = useState(initialDocument.title)
   const [canvasColor, setCanvasColor] = useState<CanvasColorId>((initialDocument.canvasColor as CanvasColorId | undefined) ?? 'mist')
   const [nodes, setNodes] = useState<Array<Node<FlowNodeData>>>([])
   const [edges, setEdges] = useState(initialDocument.edges)
+  const [interactionState, setInteractionState] = useState<InteractionState>({ drag: null })
   const [viewportSnapshot, setViewportSnapshot] = useState(initialDocument.viewport)
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([])
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<string[]>([])
   const [gridVisible, setGridVisible] = useState(true)
+  const [interactionRenderPhase, setInteractionRenderPhase] = useState<MediaPerformancePhase>('idle')
+  const [viewportZoomInteractionActive, setViewportZoomInteractionActive] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [pastSnapshots, setPastSnapshots] = useState<FlowSnapshot[]>([])
   const [futureSnapshots, setFutureSnapshots] = useState<FlowSnapshot[]>([])
   const [lastSavedAt, setLastSavedAt] = useState(initialDocument.updatedAt)
   const [lastSaveMode, setLastSaveMode] = useState<'manual' | 'auto'>('manual')
   const [edgeToolbar, setEdgeToolbar] = useState<EdgeToolbarState>(null)
-  const [connectionPreviewTargetId, setConnectionPreviewTargetId] = useState<string | null>(null)
-  const [activeImageTool, setActiveImageTool] = useState<{ nodeId: string; mode: Exclude<ImageToolMode, null> } | null>(null)
+  const [connectionInteractionState, setConnectionInteractionState] = useState<ConnectionInteractionState>({
+    previewTargetId: null,
+  })
+  const [activeImageTool, setActiveImageTool] = useState<ActiveImageToolState | null>(null)
   const [imageAssetMap, setImageAssetMap] = useState<Record<string, StoredImageAssetRecord>>({})
   const [videoAssetMap, setVideoAssetMap] = useState<Record<string, StoredVideoAssetRecord>>({})
   const [videoObjectUrlMap, setVideoObjectUrlMap] = useState<Record<string, string>>({})
-  const [activeImageInteractionNodeId, setActiveImageInteractionNodeId] = useState<string | null>(null)
+  const [hoverInteractionState, setHoverInteractionState] = useState<HoverInteractionState>({
+    activeMediaNodeId: null,
+    hoveredVideoNodeIds: [],
+  })
   const [imageViewer, setImageViewer] = useState<ImageViewerState | null>(null)
   const [videoViewer, setVideoViewer] = useState<VideoViewerState | null>(null)
   const [boardViewer, setBoardViewer] = useState<BoardViewerState | null>(null)
-  const [hoveredVideoNodeIds, setHoveredVideoNodeIds] = useState<string[]>([])
   const [canvasViewportSize, setCanvasViewportSize] = useState({ width: 0, height: 0 })
   const [canvasPaletteOpen, setCanvasPaletteOpen] = useState(false)
   const [tonePaletteOpen, setTonePaletteOpen] = useState(false)
   const [isDockOpen, setIsDockOpen] = useState(false)
-  const [anytypeBinding, setAnytypeBinding] = useState<AnytypeFlowBinding>(() => readAnytypeFlowBinding(flowId))
+  const [interactionVisualSimplificationDisabled] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      window.localStorage.getItem(interactionVisualSimplificationFlag) === '1',
+  )
+  const [anytypeBinding, setAnytypeBinding] = useState<AnytypeFlowBinding>(() => readAnytypeFlowBinding(activeFlowId))
   const [anytypeStatus, setAnytypeStatus] = useState<AnytypeBridgeStatus | null>(null)
   const [anytypeSpaces, setAnytypeSpaces] = useState<AnytypeSpace[]>([])
   const [anytypeBusy, setAnytypeBusy] = useState(false)
   const [anytypeMessage, setAnytypeMessage] = useState<string>('')
+  const [minimaxStatus, setMiniMaxStatus] = useState<MiniMaxBridgeStatus | null>(null)
+  const [minimaxBusyAction, setMiniMaxBusyAction] = useState<'text' | 'image' | 'video' | 'design-voice' | 'clone-voice' | 'speech' | 'status' | null>(null)
+  const [minimaxPromptDraft, setMiniMaxPromptDraft] = useState('')
+  const [minimaxVoiceDesignPrompt, setMiniMaxVoiceDesignPrompt] = useState('')
+  const [minimaxVoicePreviewText, setMiniMaxVoicePreviewText] = useState('你好，我是你在白板里设计出来的新声音。')
+  const [minimaxVoiceCloneIdDraft, setMiniMaxVoiceCloneIdDraft] = useState('')
+  const [minimaxSpeechTextDraft, setMiniMaxSpeechTextDraft] = useState('这是一段用于验证声音设计和声音克隆节点的示例语音。')
+  const [minimaxVoiceCloneSource, setMiniMaxVoiceCloneSource] = useState<{ fileName: string; dataUrl: string } | null>(null)
+  const [minimaxMessage, setMiniMaxMessage] = useState('')
   const [localFileMessage, setLocalFileMessage] = useState('')
   const [localFileHandle, setLocalFileHandleState] = useState<FileSystemFileHandle | null>(null)
   const [localFileName, setLocalFileName] = useState('')
   const [localFilePathLabel, setLocalFilePathLabel] = useState('')
+  const [projectId, setProjectId] = useState(initialProjectInfo.id)
+  const [projectTitle, setProjectTitle] = useState(initialProjectInfo.title)
   const [workspaceDirectoryHandle, setWorkspaceDirectoryHandleState] = useState<FileSystemDirectoryHandle | null>(null)
   const [workspaceDirectoryName, setWorkspaceDirectoryName] = useState('')
-  const autoCreatedWorkspaceFileRef = useRef<string | null>(null)
+  const recentImageImportRef = useRef<{ signature: string; timestamp: number } | null>(null)
   const recentVideoImportRef = useRef<{ signature: string; timestamp: number } | null>(null)
   const lastPersistedSignatureRef = useRef(getDocumentSignature(initialDocument))
   const videoObjectUrlCacheRef = useRef<Map<string, string>>(new Map())
+  const toolbarTitle = hasActiveBoard ? boardTitle : projectTitle
   const boardSummaryMap = useMemo(
     () => Object.fromEntries(boardSummaries.map((summary) => [summary.id, summary])),
     [boardSummaries],
   )
+  const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node] as const)), [nodes])
+  const mediaNodes = useMemo(
+    () => nodes.filter((node) => isImageNode(node) || isVideoNode(node)),
+    [nodes],
+  )
+  const videoNodes = useMemo(() => nodes.filter((node) => isVideoNode(node)), [nodes])
+  const nodeByIdRef = useRef(nodeById)
+  const imageAssetMapRef = useRef(imageAssetMap)
+  const videoAssetMapRef = useRef(videoAssetMap)
+  const videoObjectUrlMapRef = useRef(videoObjectUrlMap)
+  const draggedNodeIds = useMemo(
+    () => new Set(interactionState.drag?.nodeIds ?? []),
+    [interactionState.drag?.nodeIds],
+  )
+  const selectedSingleNode = selectedNodeIds.length === 1 ? nodeById.get(selectedNodeIds[0]) ?? null : null
+  const selectedTextPrompt = useMemo(() => {
+    if (selectedSingleNode?.type !== 'editableText') {
+      return ''
+    }
+
+    const nodeData = selectedSingleNode.data as EditableTextNodeData
+    return stripHtml(nodeData.contentHtml ?? '')
+  }, [selectedSingleNode])
+  const selectedAudioNode = useMemo(
+    () => (selectedSingleNode && isAudioNode(selectedSingleNode) ? selectedSingleNode as Node<AudioNodeData> : null),
+    [selectedSingleNode],
+  )
+  const shouldSimplifyInteractionVisuals =
+    !interactionVisualSimplificationDisabled &&
+    interactionRenderPhase !== 'idle'
+  const shouldFreezeRenderedCulling = interactionRenderPhase !== 'idle'
+  const shouldFreezeRenderedEdges = interactionRenderPhase !== 'idle'
+  const shouldMountAllRenderedNodes = shouldFreezeRenderedCulling && viewportZoomInteractionActive
+  const interactionRenderShellBuffer = useMemo(
+    () => getInteractionRenderShellBuffer(canvasViewportSize),
+    [canvasViewportSize],
+  )
+
+  const setViewportZoomInteraction = useCallback((active: boolean) => {
+    if (viewportZoomInteractionRef.current === active) {
+      return
+    }
+
+    viewportZoomInteractionRef.current = active
+    setViewportZoomInteractionActive(active)
+  }, [])
+
+  useEffect(() => {
+    nodeByIdRef.current = nodeById
+  }, [nodeById])
+
+  useEffect(() => {
+    imageAssetMapRef.current = imageAssetMap
+  }, [imageAssetMap])
+
+  useEffect(() => {
+    videoAssetMapRef.current = videoAssetMap
+  }, [videoAssetMap])
+
+  useEffect(() => {
+    videoObjectUrlMapRef.current = videoObjectUrlMap
+  }, [videoObjectUrlMap])
+
+  useEffect(() => {
+    if (interactionRenderPhase === 'idle') {
+      setViewportZoomInteraction(false)
+    }
+  }, [interactionRenderPhase, setViewportZoomInteraction])
+
+  useEffect(() => {
+    setPanRenderVerificationPhase(interactionRenderPhase)
+    recordCanvasPerformanceDiagnostic(
+      {
+        kind: 'interaction-visual-mode',
+        component: 'FlowBoardPage',
+        phase: interactionRenderPhase,
+        simplified: shouldSimplifyInteractionVisuals,
+        zoomShellFreeze: shouldMountAllRenderedNodes,
+      },
+      {
+        state: {
+          interactionVisualPhase: interactionRenderPhase,
+          interactionVisualSimplified: shouldSimplifyInteractionVisuals,
+          interactionZoomShellFreeze: shouldMountAllRenderedNodes,
+        },
+      },
+    )
+  }, [interactionRenderPhase, shouldMountAllRenderedNodes, shouldSimplifyInteractionVisuals])
+
+  useEffect(() => {
+    recordCanvasPerformanceDiagnostic(
+      {
+        kind: 'interaction-render-layer',
+        component: 'FlowBoardPage',
+        phase: interactionRenderPhase,
+        renderedNodeCount: renderedNodeIdsDebugRef.current.length,
+        renderedEdgeCount: renderedEdgeIdsDebugRef.current.length,
+        renderedCullingMode: shouldMountAllRenderedNodes
+          ? 'all-mounted-zoom'
+          : shouldFreezeRenderedCulling
+            ? 'coarse'
+            : 'exact',
+        renderedEdgeCullingMode: shouldFreezeRenderedEdges ? 'all-mounted' : 'exact',
+        renderedShellBuffer: shouldFreezeRenderedCulling ? interactionRenderShellBuffer : null,
+        controlsVisible: !isEmbedMode && !shouldSimplifyInteractionVisuals,
+        backgroundVisible: gridVisible && !shouldSimplifyInteractionVisuals,
+        internalVisibleElementCulling: false,
+      },
+      {
+        state: {
+          interactionRenderLayerPhase: interactionRenderPhase,
+          interactionRenderedNodeCount: renderedNodeIdsDebugRef.current.length,
+          interactionRenderedEdgeCount: renderedEdgeIdsDebugRef.current.length,
+          interactionRenderedCullingMode: shouldMountAllRenderedNodes
+            ? 'all-mounted-zoom'
+            : shouldFreezeRenderedCulling
+              ? 'coarse'
+              : 'exact',
+          interactionRenderedEdgeCullingMode: shouldFreezeRenderedEdges ? 'all-mounted' : 'exact',
+          interactionRenderedShellBufferX: shouldFreezeRenderedCulling ? interactionRenderShellBuffer.x : 0,
+          interactionRenderedShellBufferY: shouldFreezeRenderedCulling ? interactionRenderShellBuffer.y : 0,
+          interactionInternalVisibleElementCulling: false,
+        },
+      },
+    )
+  }, [
+    gridVisible,
+    interactionRenderShellBuffer,
+    interactionRenderPhase,
+    isEmbedMode,
+    shouldFreezeRenderedCulling,
+    shouldFreezeRenderedEdges,
+    shouldMountAllRenderedNodes,
+    shouldSimplifyInteractionVisuals,
+  ])
 
   const directUrl = useMemo(() => {
     if (typeof window === 'undefined') {
-      return `/flow?id=${flowId}`
+      return activeFlowId ? `/flow?id=${activeFlowId}` : '/flow'
     }
 
     const nextUrl = new URL(window.location.href)
-    nextUrl.searchParams.set('id', flowId)
+    if (activeFlowId) {
+      nextUrl.searchParams.set('id', activeFlowId)
+    } else {
+      nextUrl.searchParams.delete('id')
+    }
     nextUrl.searchParams.delete('embed')
     nextUrl.searchParams.delete('readonly')
     return nextUrl.toString()
-  }, [flowId])
+  }, [activeFlowId])
 
   const readonlyEmbedUrl = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -1307,6 +2403,85 @@ function FlowEditor({
     return () => observer.disconnect()
   }, [])
 
+  const clearMediaPerformanceSettleTimer = useCallback(() => {
+    if (mediaPerformanceSettleTimerRef.current !== null) {
+      window.clearTimeout(mediaPerformanceSettleTimerRef.current)
+      mediaPerformanceSettleTimerRef.current = null
+    }
+  }, [])
+
+  const clearMediaViewportMoveEndTimer = useCallback(() => {
+    if (mediaViewportMoveEndTimerRef.current !== null) {
+      window.clearTimeout(mediaViewportMoveEndTimerRef.current)
+      mediaViewportMoveEndTimerRef.current = null
+    }
+  }, [])
+
+  const setMediaPerformancePhase = useCallback((phase: MediaPerformancePhase, viewportZoom?: number) => {
+    const currentSnapshot = mediaRuntimeStoreRef.current.getPerformanceSnapshot()
+    const nextZoom = viewportZoom ?? currentSnapshot.viewportZoom
+
+    if (currentSnapshot.phase === phase && currentSnapshot.viewportZoom === nextZoom) {
+      return
+    }
+
+    mediaRuntimeStoreRef.current.setPerformanceSnapshot({
+      phase,
+      viewportZoom: nextZoom,
+    })
+    setInteractionRenderPhase(phase)
+    recordCanvasInteractionPhaseDiagnostic(phase, {
+      viewportZoom: Number(nextZoom.toFixed(4)),
+      dragging: mediaPerformanceFlagsRef.current.dragging,
+      viewportMoving: mediaPerformanceFlagsRef.current.viewportMoving,
+    })
+  }, [])
+
+  const syncMediaPerformanceMode = useCallback((viewportZoom?: number) => {
+    const { dragging, viewportMoving } = mediaPerformanceFlagsRef.current
+    const nextZoom = viewportZoom ?? mediaRuntimeStoreRef.current.getPerformanceSnapshot().viewportZoom
+
+    if (dragging || viewportMoving) {
+      clearMediaPerformanceSettleTimer()
+      setMediaPerformancePhase('interactive', nextZoom)
+      return
+    }
+
+    clearMediaPerformanceSettleTimer()
+    setMediaPerformancePhase('settling', nextZoom)
+    mediaPerformanceSettleTimerRef.current = window.setTimeout(() => {
+      mediaPerformanceSettleTimerRef.current = null
+      setMediaPerformancePhase('idle', nextZoom)
+    }, mediaInteractionSettleDelayMs)
+  }, [clearMediaPerformanceSettleTimer, setMediaPerformancePhase])
+
+  const setMediaDraggingActive = useCallback((active: boolean) => {
+    if (mediaPerformanceFlagsRef.current.dragging === active) {
+      return
+    }
+
+    mediaPerformanceFlagsRef.current = {
+      ...mediaPerformanceFlagsRef.current,
+      dragging: active,
+    }
+    syncMediaPerformanceMode()
+  }, [syncMediaPerformanceMode])
+
+  const setMediaViewportMovingActive = useCallback((active: boolean, viewportZoom?: number) => {
+    if (
+      mediaPerformanceFlagsRef.current.viewportMoving === active &&
+      viewportZoom === undefined
+    ) {
+      return
+    }
+
+    mediaPerformanceFlagsRef.current = {
+      ...mediaPerformanceFlagsRef.current,
+      viewportMoving: active,
+    }
+    syncMediaPerformanceMode(viewportZoom)
+  }, [syncMediaPerformanceMode])
+
   const visibleVideoNodeIds = useMemo(() => {
     if (canvasViewportSize.width <= 0 || canvasViewportSize.height <= 0) {
       return new Set<string>()
@@ -1316,13 +2491,10 @@ function FlowEditor({
     const minY = -viewportSnapshot.y / viewportSnapshot.zoom
     const maxX = (canvasViewportSize.width - viewportSnapshot.x) / viewportSnapshot.zoom
     const maxY = (canvasViewportSize.height - viewportSnapshot.y) / viewportSnapshot.zoom
-    const nodeMap = new Map(nodes.map((node) => [node.id, node] as const))
-
     return new Set(
-      nodes
-        .filter((node) => isVideoNode(node))
+      videoNodes
         .filter((node) => {
-          const absolutePosition = getNodeAbsolutePosition(node, nodeMap)
+          const absolutePosition = getNodeAbsolutePosition(node, nodeById)
           const size = getNodeSize(node)
           const right = absolutePosition.x + size.width
           const bottom = absolutePosition.y + size.height
@@ -1331,23 +2503,171 @@ function FlowEditor({
         })
         .map((node) => node.id),
     )
-  }, [canvasViewportSize.height, canvasViewportSize.width, nodes, viewportSnapshot.x, viewportSnapshot.y, viewportSnapshot.zoom])
+  }, [canvasViewportSize.height, canvasViewportSize.width, nodeById, videoNodes, viewportSnapshot.x, viewportSnapshot.y, viewportSnapshot.zoom])
 
   const autoplayVideoNodeIds = useMemo(() => {
-    const visibleHoveredIds = hoveredVideoNodeIds.filter((nodeId) => visibleVideoNodeIds.has(nodeId))
+    const visibleHoveredIds = hoverInteractionState.hoveredVideoNodeIds.filter((nodeId) => visibleVideoNodeIds.has(nodeId))
     return new Set(visibleHoveredIds.slice(-videoPreviewConcurrencyLimit))
-  }, [hoveredVideoNodeIds, visibleVideoNodeIds])
+  }, [hoverInteractionState.hoveredVideoNodeIds, visibleVideoNodeIds])
+
+  const applyNodeVisualInteractionSnapshot = useCallback((
+    runtimeVisibleNodeIds = runtimeVisibleNodeIdsRef.current,
+    renderMountedNodeIds = renderMountedNodeIdsRef.current,
+  ) => {
+    nodeVisualInteractionStoreRef.current.setSnapshot({
+      previewTargetId: connectionInteractionState.previewTargetId,
+      activeImageTool,
+      autoplayVideoNodeIds,
+      renderMountedNodeIds,
+      runtimeVisibleNodeIds,
+    })
+  }, [activeImageTool, autoplayVideoNodeIds, connectionInteractionState.previewTargetId])
+
+  const commitRuntimeVisibleNodeIds = useCallback(({
+    nextVisibleNodeIds,
+    mode,
+    reason,
+    viewport,
+  }: {
+    nextVisibleNodeIds: Set<string>
+    mode: 'coarse' | 'exact'
+    reason: string
+    viewport: Viewport
+  }) => {
+    const previousVisibleNodeIds = runtimeVisibleNodeIdsRef.current
+    const enteredNodeIds = Array.from(nextVisibleNodeIds).filter((nodeId) => !previousVisibleNodeIds.has(nodeId))
+    const exitedNodeIds = Array.from(previousVisibleNodeIds).filter((nodeId) => !nextVisibleNodeIds.has(nodeId))
+    const didChange = !areNodeIdSetsEqual(previousVisibleNodeIds, nextVisibleNodeIds)
+
+    runtimeVisibleNodeIdsRef.current = nextVisibleNodeIds
+
+    if (!didChange) {
+      return
+    }
+
+    recordCanvasVisibilityDiagnostic({
+      mode,
+      reason,
+      total: nextVisibleNodeIds.size,
+      entered: enteredNodeIds,
+      exited: exitedNodeIds,
+      viewport,
+      phase: mediaRuntimeStoreRef.current.getPerformanceSnapshot().phase,
+    })
+
+    applyNodeVisualInteractionSnapshot(nextVisibleNodeIds)
+  }, [applyNodeVisualInteractionSnapshot])
+
+  const applyExactRuntimeVisibleNodeIds = useCallback((viewport?: Viewport, reason = 'idle-sync') => {
+    const nextViewport = viewport ?? (
+      reactFlow.viewportInitialized
+        ? reactFlow.getViewport()
+        : viewportSnapshot
+    )
+    const nextVisibleNodeIds = computeRuntimeVisibleNodeIds({
+      nodes: mediaNodes,
+      viewport: nextViewport,
+      viewportSize: canvasViewportSize,
+      forcedVisibleNodeIds: draggedNodeIds,
+    })
+
+    exactVisibleNodeIdsRef.current = nextVisibleNodeIds
+    commitRuntimeVisibleNodeIds({
+      nextVisibleNodeIds,
+      mode: 'exact',
+      reason,
+      viewport: nextViewport,
+    })
+  }, [
+    canvasViewportSize,
+    commitRuntimeVisibleNodeIds,
+    draggedNodeIds,
+    mediaNodes,
+    reactFlow,
+    viewportSnapshot,
+  ])
+
+  const applyCoarseRuntimeVisibleNodeIds = useCallback((viewport?: Viewport, reason = 'interaction-freeze') => {
+    const nextViewport = viewport ?? (
+      reactFlow.viewportInitialized
+        ? reactFlow.getViewport()
+        : viewportSnapshot
+    )
+    const nextVisibleNodeIds = computeInteractionVisibleNodeIds({
+      nodes: mediaNodes,
+      viewport: nextViewport,
+      viewportSize: canvasViewportSize,
+      forcedVisibleNodeIds: draggedNodeIds,
+    })
+
+    coarseVisibleNodeIdsRef.current = nextVisibleNodeIds
+    commitRuntimeVisibleNodeIds({
+      nextVisibleNodeIds,
+      mode: 'coarse',
+      reason,
+      viewport: nextViewport,
+    })
+  }, [
+    canvasViewportSize,
+    commitRuntimeVisibleNodeIds,
+    draggedNodeIds,
+    mediaNodes,
+    reactFlow,
+    viewportSnapshot,
+  ])
+
+  useLayoutEffect(() => {
+    mediaRuntimeStoreRef.current.setImageAssetMap(imageAssetMap)
+  }, [imageAssetMap])
+
+  useLayoutEffect(() => {
+    mediaRuntimeStoreRef.current.setVideoAssetMap(videoAssetMap)
+  }, [videoAssetMap])
+
+  useLayoutEffect(() => {
+    mediaRuntimeStoreRef.current.setVideoObjectUrlMap(videoObjectUrlMap)
+  }, [videoObjectUrlMap])
+
+  useLayoutEffect(() => {
+    applyNodeVisualInteractionSnapshot()
+  }, [applyNodeVisualInteractionSnapshot])
+
+  useLayoutEffect(() => {
+    if (mediaPerformanceFlagsRef.current.viewportMoving) {
+      return
+    }
+
+    applyExactRuntimeVisibleNodeIds()
+  }, [applyExactRuntimeVisibleNodeIds])
 
   useEffect(() => {
-    const activeVideoIds = new Set(nodes.filter((node) => isVideoNode(node)).map((node) => node.id))
-    setHoveredVideoNodeIds((currentIds) => currentIds.filter((nodeId) => activeVideoIds.has(nodeId)))
-  }, [nodes])
+    const activeVideoIds = new Set(videoNodes.map((node) => node.id))
+    setHoverInteractionState((currentState) => {
+      const nextIds = currentState.hoveredVideoNodeIds.filter((nodeId) => activeVideoIds.has(nodeId))
+
+      if (nextIds.length === currentState.hoveredVideoNodeIds.length) {
+        return currentState
+      }
+
+      return {
+        ...currentState,
+        hoveredVideoNodeIds: nextIds,
+      }
+    })
+  }, [videoNodes])
+
+  useEffect(() => () => {
+    clearMediaViewportMoveEndTimer()
+    clearMediaPerformanceSettleTimer()
+    mediaRuntimeStoreRef.current.reset()
+    nodeVisualInteractionStoreRef.current.reset()
+  }, [clearMediaPerformanceSettleTimer, clearMediaViewportMoveEndTimer])
 
   useEffect(() => {
     let cancelled = false
 
-    async function restoreLinkedFileHandle() {
-      const nextHandle = await getLocalFlowFileHandle(flowId)
+    async function restoreProjectFileHandle() {
+      const nextHandle = await getProjectFileHandle()
 
       if (cancelled) {
         return
@@ -1371,7 +2691,7 @@ function FlowEditor({
         setLocalFileName(file.name)
         setLocalFilePathLabel(file.name)
       } catch {
-        await deleteLocalFlowFileHandle(flowId)
+        await deleteProjectFileHandle()
 
         if (!cancelled) {
           setLocalFileHandleState(null)
@@ -1381,12 +2701,12 @@ function FlowEditor({
       }
     }
 
-    void restoreLinkedFileHandle()
+    void restoreProjectFileHandle()
 
     return () => {
       cancelled = true
     }
-  }, [flowId])
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -1424,6 +2744,7 @@ function FlowEditor({
           setWorkspaceDirectoryHandleState(nextHandle)
           setWorkspaceDirectoryName(nextHandle.name)
         }
+
       } catch {
         await deleteWorkspaceDirectoryHandle()
 
@@ -1442,17 +2763,25 @@ function FlowEditor({
   }, [])
 
   useEffect(() => {
-    onLocalFileStateChange?.({
-      flowId,
-      fileName: localFileName,
+    writePersistedProjectInfo({
+      id: projectId,
+      title: projectTitle,
     })
-  }, [flowId, localFileName, onLocalFileStateChange])
+  }, [projectId, projectTitle])
+
+  useEffect(() => {
+    onLocalFileStateChange?.({
+      projectId,
+      fileName: localFileName,
+      lastFlowId: hasActiveBoard ? activeFlowId : undefined,
+    })
+  }, [activeFlowId, hasActiveBoard, localFileName, onLocalFileStateChange, projectId])
 
   useEffect(() => {
     setIsDockOpen(false)
     setCanvasPaletteOpen(false)
     setTonePaletteOpen(false)
-  }, [flowId])
+  }, [activeFlowId])
 
   const editableEmbedUrl = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -1470,24 +2799,16 @@ function FlowEditor({
       sourceNodes: Array<Node<StoredNodeData>>,
       options: {
         readOnly: boolean
-        connectionPreviewTargetId?: string | null
         onTitleChange: (nodeId: string, nextValue: string) => void
+        onAudioTitleChange: (nodeId: string, nextValue: string) => void
         onContentChange: (nodeId: string, nextValue: string) => void
         onImageTitleChange: (nodeId: string, nextValue: string) => void
         onImageOverlayChange: (nodeId: string, nextValue: StoredImageOverlayStroke[]) => void
         onImageToolChange: (nodeId: string, nextValue: ImageToolMode) => void
-        activeImageTool: { nodeId: string; mode: Exclude<ImageToolMode, null> } | null
-        imageAssetMap: Record<string, StoredImageAssetRecord>
-        videoAssetMap: Record<string, StoredVideoAssetRecord>
-        videoObjectUrlMap: Record<string, string>
-        activeImageInteractionNodeId: string | null
-        imageViewerNodeId: string | null
-        viewportZoom: number
         onImageViewerOpen: (nodeId: string) => void
         onVideoTitleChange: (nodeId: string, nextValue: string) => void
         onVideoViewerOpen: (nodeId: string) => void
         onVideoHoverChange: (nodeId: string, hovered: boolean) => void
-        autoplayVideoNodeIds: Set<string>
         onVideoResizeStateChange: (nodeId: string, nextValue: boolean) => void
         onImageResizeStateChange: (nodeId: string, nextValue: boolean) => void
         onBoardPreview: (boardId: string) => void
@@ -1499,7 +2820,7 @@ function FlowEditor({
         onGroupCollapseToggle: (nodeId: string, anchor?: { xRatio: number, yRatio: number }) => void
       },
     ): Array<Node<FlowNodeData>> =>
-      sourceNodes.map((node) => {
+      sanitizeStoredNodeHierarchy(sourceNodes).map((node) => {
         if (isGroupNode(node)) {
           const groupData = node.data as StoredGroupNodeData
 
@@ -1522,80 +2843,40 @@ function FlowEditor({
         }
 
         if (node.type === 'imageNode') {
-          const imageData = node.data as StoredImageNodeData
-          const imageAsset = imageData.assetId ? options.imageAssetMap[imageData.assetId] : null
-          const fittedSize = fitImageNodeSize(imageData.naturalWidth, imageData.naturalHeight)
-          const nodeSize = fittedSize
-          const renderVariant = chooseImageVariant(nodeSize.width, nodeSize.height, options.viewportZoom, {
-            interactive: options.activeImageInteractionNodeId === node.id,
-            viewer: options.imageViewerNodeId === node.id,
+          return buildAttachedImageNode(node as Node<StoredImageNodeData>, {
+            readOnly: options.readOnly,
+            groupedChildZIndex,
+            onTitleChange: options.onImageTitleChange,
+            onOverlayChange: options.onImageOverlayChange,
+            onToolChange: options.onImageToolChange,
+            onOpenViewer: options.onImageViewerOpen,
+            onResizeStateChange: options.onImageResizeStateChange,
+            onEditStart: options.onEditStart,
+            onEditEnd: options.onEditEnd,
           })
-          const resolvedImageSrc = imageAsset?.variants[renderVariant] ?? imageData.imageSrc
+        }
 
-          return {
-            ...node,
-            style: {
-              ...node.style,
-              width: fittedSize.width,
-              height: fittedSize.height,
-            },
-            zIndex: node.parentNode ? groupedChildZIndex : node.zIndex,
-            data: {
-              title: imageData.title,
-              assetId: imageData.assetId,
-              imageSrc: imageData.imageSrc,
-              resolvedImageSrc,
-              naturalWidth: imageData.naturalWidth,
-              naturalHeight: imageData.naturalHeight,
-              overlayStrokes: imageData.overlayStrokes ?? [],
-              assetStatus: imageData.assetId ? (imageAsset ? 'ready' : 'loading') : imageData.imageSrc ? 'ready' : 'missing',
-              renderVariant,
-              connectionHint: node.id === options.connectionPreviewTargetId,
-              activeTool: options.activeImageTool?.nodeId === node.id ? options.activeImageTool.mode : null,
-              onTitleChange: (nextValue: string) => options.onImageTitleChange(node.id, nextValue),
-              onOverlayChange: (nextValue: StoredImageOverlayStroke[]) => options.onImageOverlayChange(node.id, nextValue),
-              onToolChange: (nextValue: ImageToolMode) => options.onImageToolChange(node.id, nextValue),
-              onOpenViewer: () => options.onImageViewerOpen(node.id),
-              onResizeStateChange: (nextValue: boolean) => options.onImageResizeStateChange(node.id, nextValue),
-              onEditStart: () => options.onEditStart(node.id),
-              onEditEnd: options.onEditEnd,
-              readOnly: options.readOnly,
-            },
-          }
+        if (node.type === 'audioNode') {
+          return buildAttachedAudioNode(node as Node<StoredAudioNodeData>, {
+            readOnly: options.readOnly,
+            groupedChildZIndex,
+            onTitleChange: options.onAudioTitleChange,
+            onEditStart: options.onEditStart,
+            onEditEnd: options.onEditEnd,
+          })
         }
 
         if (node.type === 'videoNode') {
-          const videoData = node.data as StoredVideoNodeData
-          const videoAsset = videoData.assetId ? options.videoAssetMap[videoData.assetId] : null
-          const fittedSize = fitVideoNodeSize(videoData.naturalWidth, videoData.naturalHeight)
-
-          return {
-            ...node,
-            style: {
-              ...node.style,
-              width: fittedSize.width,
-              height: fittedSize.height,
-            },
-            zIndex: node.parentNode ? groupedChildZIndex : node.zIndex,
-            data: {
-              title: videoData.title,
-              assetId: videoData.assetId,
-              posterSrc: videoAsset?.posterSrc ?? videoData.posterSrc,
-              resolvedVideoSrc: videoData.assetId ? options.videoObjectUrlMap[videoData.assetId] : undefined,
-              naturalWidth: videoData.naturalWidth,
-              naturalHeight: videoData.naturalHeight,
-              duration: videoData.duration,
-              connectionHint: node.id === options.connectionPreviewTargetId,
-              autoplayEnabled: options.autoplayVideoNodeIds.has(node.id),
-              onTitleChange: (nextValue: string) => options.onVideoTitleChange(node.id, nextValue),
-              onOpenViewer: () => options.onVideoViewerOpen(node.id),
-              onHoverChange: (hovered: boolean) => options.onVideoHoverChange(node.id, hovered),
-              onResizeStateChange: (nextValue: boolean) => options.onVideoResizeStateChange(node.id, nextValue),
-              onEditStart: () => options.onEditStart(node.id),
-              onEditEnd: options.onEditEnd,
-              readOnly: options.readOnly,
-            },
-          }
+          return buildAttachedVideoNode(node as Node<StoredVideoNodeData>, {
+            readOnly: options.readOnly,
+            groupedChildZIndex,
+            onTitleChange: options.onVideoTitleChange,
+            onOpenViewer: options.onVideoViewerOpen,
+            onHoverChange: options.onVideoHoverChange,
+            onResizeStateChange: options.onVideoResizeStateChange,
+            onEditStart: options.onEditStart,
+            onEditEnd: options.onEditEnd,
+          })
         }
 
         if (isBoardNode(node)) {
@@ -1608,7 +2889,6 @@ function FlowEditor({
               title: boardData.title,
               boardId: boardData.boardId,
               canvasColor: boardData.canvasColor,
-              connectionHint: node.id === options.connectionPreviewTargetId,
               onPreviewBoard: () => options.onBoardPreview(boardData.boardId),
               onOpenBoard: () => options.onBoardOpen(boardData.boardId),
               readOnly: options.readOnly,
@@ -1625,7 +2905,6 @@ function FlowEditor({
             title: editableData.title,
             contentHtml: editableData.contentHtml,
             tone: editableData.tone,
-            connectionHint: node.id === options.connectionPreviewTargetId,
             onTitleChange: (nextValue: string) => options.onTitleChange(node.id, nextValue),
             onContentChange: (nextValue: string) => options.onContentChange(node.id, nextValue),
             onEditStart: () => options.onEditStart(node.id),
@@ -1656,47 +2935,15 @@ function FlowEditor({
         }
 
         if (isImageNode(node)) {
-          const imageData = node.data as ImageNodeData
-          const fittedSize = fitImageNodeSize(imageData.naturalWidth, imageData.naturalHeight)
+          return toStoredImageNode(node as Node<ImageNodeData>)
+        }
 
-          return {
-            ...node,
-            style: {
-              ...node.style,
-              width: fittedSize.width,
-              height: fittedSize.height,
-            },
-            data: {
-              title: imageData.title,
-              assetId: imageData.assetId,
-              imageSrc: imageData.imageSrc,
-              naturalWidth: imageData.naturalWidth,
-              naturalHeight: imageData.naturalHeight,
-              overlayStrokes: imageData.overlayStrokes,
-            },
-          }
+        if (isAudioNode(node)) {
+          return toStoredAudioNode(node as Node<AudioNodeData>)
         }
 
         if (isVideoNode(node)) {
-          const videoData = node.data as VideoNodeData
-          const fittedSize = fitVideoNodeSize(videoData.naturalWidth, videoData.naturalHeight)
-
-          return {
-            ...node,
-            style: {
-              ...node.style,
-              width: fittedSize.width,
-              height: fittedSize.height,
-            },
-            data: {
-              title: videoData.title,
-              assetId: videoData.assetId,
-              posterSrc: videoData.posterSrc,
-              naturalWidth: videoData.naturalWidth,
-              naturalHeight: videoData.naturalHeight,
-              duration: videoData.duration,
-            },
-          }
+          return toStoredVideoNode(node as Node<VideoNodeData>)
         }
 
         if (isBoardNode(node)) {
@@ -1725,6 +2972,7 @@ function FlowEditor({
       }),
     [],
   )
+  const storedCanvasNodes = useMemo(() => toStoredNodes(nodes), [nodes, toStoredNodes])
 
   const handleNodeTitleChange = useCallback((nodeId: string, nextTitle: string) => {
     if (isReadonly) {
@@ -1756,6 +3004,27 @@ function FlowEditor({
     setNodes((currentNodes) =>
       currentNodes.map((node) =>
         node.id === nodeId && isImageNode(node)
+          ? {
+              ...node,
+              data: {
+                ...node.data,
+                title: nextTitle,
+              },
+            }
+          : node,
+      ),
+    )
+  }, [isReadonly])
+
+  const handleAudioTitleChange = useCallback((nodeId: string, nextTitle: string) => {
+    if (isReadonly) {
+      return
+    }
+
+    hasUnsavedChangesRef.current = true
+    setNodes((currentNodes) =>
+      currentNodes.map((node) =>
+        node.id === nodeId && isAudioNode(node)
           ? {
               ...node,
               data: {
@@ -1882,27 +3151,41 @@ function FlowEditor({
   }, [isReadonly])
 
   const handleImageResizeStateChange = useCallback((nodeId: string, nextValue: boolean) => {
-    setActiveImageInteractionNodeId((currentValue) => {
-      if (nextValue) {
-        return nodeId
-      }
+    setHoverInteractionState((currentState) => {
+      const nextActiveMediaNodeId = nextValue
+        ? nodeId
+        : currentState.activeMediaNodeId === nodeId
+          ? null
+          : currentState.activeMediaNodeId
 
-      return currentValue === nodeId ? null : currentValue
+      return nextActiveMediaNodeId === currentState.activeMediaNodeId
+        ? currentState
+        : {
+            ...currentState,
+            activeMediaNodeId: nextActiveMediaNodeId,
+          }
     })
   }, [])
 
   const handleVideoResizeStateChange = useCallback((nodeId: string, nextValue: boolean) => {
-    setActiveImageInteractionNodeId((currentValue) => {
-      if (nextValue) {
-        return nodeId
-      }
+    setHoverInteractionState((currentState) => {
+      const nextActiveMediaNodeId = nextValue
+        ? nodeId
+        : currentState.activeMediaNodeId === nodeId
+          ? null
+          : currentState.activeMediaNodeId
 
-      return currentValue === nodeId ? null : currentValue
+      return nextActiveMediaNodeId === currentState.activeMediaNodeId
+        ? currentState
+        : {
+            ...currentState,
+            activeMediaNodeId: nextActiveMediaNodeId,
+          }
     })
   }, [])
 
   const handleOpenImageViewer = useCallback((nodeId: string) => {
-    const activeNode = nodes.find((node) => node.id === nodeId)
+    const activeNode = nodeByIdRef.current.get(nodeId)
 
     if (!activeNode || !isImageNode(activeNode)) {
       return
@@ -1910,8 +3193,8 @@ function FlowEditor({
 
     const imageData = activeNode.data as ImageNodeData
     const src = imageData.assetId
-      ? imageAssetMap[imageData.assetId]?.variants.full ?? imageData.resolvedImageSrc ?? imageData.imageSrc ?? ''
-      : imageData.resolvedImageSrc ?? imageData.imageSrc ?? ''
+      ? imageAssetMapRef.current[imageData.assetId]?.variants.full ?? imageData.imageSrc ?? ''
+      : imageData.imageSrc ?? ''
 
     if (!src) {
       return
@@ -1923,17 +3206,17 @@ function FlowEditor({
       src,
       title: imageData.title,
     })
-  }, [imageAssetMap, nodes])
+  }, [])
 
   const handleOpenVideoViewer = useCallback((nodeId: string) => {
-    const activeNode = nodes.find((node) => node.id === nodeId)
+    const activeNode = nodeByIdRef.current.get(nodeId)
 
     if (!activeNode || !isVideoNode(activeNode)) {
       return
     }
 
     const videoData = activeNode.data as VideoNodeData
-    const src = videoData.assetId ? videoObjectUrlMap[videoData.assetId] ?? '' : ''
+    const src = videoData.assetId ? videoObjectUrlMapRef.current[videoData.assetId] ?? '' : ''
 
     if (!src) {
       return
@@ -1944,21 +3227,36 @@ function FlowEditor({
       assetId: videoData.assetId,
       src,
       title: videoData.title,
-      posterSrc: videoAssetMap[videoData.assetId ?? '']?.posterSrc ?? videoData.posterSrc,
+      posterSrc: videoAssetMapRef.current[videoData.assetId ?? '']?.posterSrc ?? videoData.posterSrc,
       duration: videoData.duration,
     })
-  }, [nodes, videoAssetMap, videoObjectUrlMap])
+  }, [])
 
   const handleVideoHoverChange = useCallback((nodeId: string, hovered: boolean) => {
-    setHoveredVideoNodeIds((currentIds) => {
-      const nextIds = currentIds.filter((currentNodeId) => currentNodeId !== nodeId)
+    setHoverInteractionState((currentState) => {
+      const isAlreadyHovered = currentState.hoveredVideoNodeIds.includes(nodeId)
 
-      if (!hovered) {
-        return nextIds
+      if (hovered && isAlreadyHovered) {
+        return currentState
       }
 
-      nextIds.push(nodeId)
-      return nextIds
+      if (!hovered && !isAlreadyHovered) {
+        return currentState
+      }
+
+      const nextHoveredVideoNodeIds = currentState.hoveredVideoNodeIds.filter((currentNodeId) => currentNodeId !== nodeId)
+
+      if (!hovered) {
+        return {
+          ...currentState,
+          hoveredVideoNodeIds: nextHoveredVideoNodeIds,
+        }
+      }
+
+      return {
+        ...currentState,
+        hoveredVideoNodeIds: [...nextHoveredVideoNodeIds, nodeId],
+      }
     })
   }, [])
 
@@ -2121,24 +3419,16 @@ function FlowEditor({
   const editorHandlers = useMemo(
     () => ({
       readOnly: isReadonly,
-      connectionPreviewTargetId,
       onTitleChange: handleNodeTitleChange,
+      onAudioTitleChange: handleAudioTitleChange,
       onContentChange: handleNodeContentChange,
       onImageTitleChange: handleImageTitleChange,
       onImageOverlayChange: handleImageOverlayChange,
       onImageToolChange: handleImageToolChange,
-      activeImageTool,
-      imageAssetMap,
-      videoAssetMap,
-      videoObjectUrlMap,
-      activeImageInteractionNodeId,
-      imageViewerNodeId: imageViewer?.nodeId ?? null,
-      viewportZoom: viewportSnapshot.zoom,
       onImageViewerOpen: handleOpenImageViewer,
       onVideoTitleChange: handleVideoTitleChange,
       onVideoViewerOpen: handleOpenVideoViewer,
       onVideoHoverChange: handleVideoHoverChange,
-      autoplayVideoNodeIds,
       onVideoResizeStateChange: handleVideoResizeStateChange,
       onImageResizeStateChange: handleImageResizeStateChange,
       onBoardPreview: handlePreviewBoardReference,
@@ -2149,7 +3439,7 @@ function FlowEditor({
       onGroupFillChange: handleGroupFillChange,
       onGroupCollapseToggle: handleGroupCollapseToggle,
     }),
-    [activeImageInteractionNodeId, activeImageTool, autoplayVideoNodeIds, connectionPreviewTargetId, handleGroupCollapseToggle, handleGroupFillChange, handleGroupTitleChange, handleImageOverlayChange, handleImageResizeStateChange, handleImageTitleChange, handleImageToolChange, handleNodeContentChange, handleNodeEditEnd, handleNodeEditStart, handleNodeTitleChange, handleOpenBoardReference, handleOpenImageViewer, handleOpenVideoViewer, handlePreviewBoardReference, handleVideoHoverChange, handleVideoResizeStateChange, handleVideoTitleChange, imageAssetMap, imageViewer?.nodeId, isReadonly, videoAssetMap, videoObjectUrlMap, viewportSnapshot.zoom],
+    [handleAudioTitleChange, handleGroupCollapseToggle, handleGroupFillChange, handleGroupTitleChange, handleImageOverlayChange, handleImageResizeStateChange, handleImageTitleChange, handleImageToolChange, handleNodeContentChange, handleNodeEditEnd, handleNodeEditStart, handleNodeTitleChange, handleOpenBoardReference, handleOpenImageViewer, handleOpenVideoViewer, handlePreviewBoardReference, handleVideoHoverChange, handleVideoResizeStateChange, handleVideoTitleChange, isReadonly],
   )
 
   useEffect(() => {
@@ -2157,20 +3447,38 @@ function FlowEditor({
     hasUnsavedChangesRef.current = false
     edgeToolbarClickAnchorRef.current = null
     lastPersistedSignatureRef.current = getDocumentSignature(initialDocument)
+    interactionStateRef.current = { drag: null }
+    mediaPerformanceFlagsRef.current = { dragging: false, viewportMoving: false }
+    viewportZoomInteractionRef.current = false
+    exactVisibleNodeIdsRef.current = new Set()
+    coarseVisibleNodeIdsRef.current = new Set()
+    renderMountedNodeIdsRef.current = new Set()
+    runtimeVisibleNodeIdsRef.current = new Set()
+    renderedNodeIdsDebugRef.current = []
+    renderedEdgeIdsDebugRef.current = []
+    retainedRenderNodeIdsRef.current = new Set()
+    clearMediaViewportMoveEndTimer()
+    clearMediaPerformanceSettleTimer()
+    setMediaPerformancePhase('idle', initialDocument.viewport.zoom)
     setBoardTitle(initialDocument.title)
     setCanvasColor((initialDocument.canvasColor as CanvasColorId | undefined) ?? 'mist')
     setEdges(initialDocument.edges)
+    setInteractionState({ drag: null })
+    setViewportZoomInteractionActive(false)
     setViewportSnapshot(initialDocument.viewport)
     setLastSavedAt(initialDocument.updatedAt)
     setLastSaveMode('manual')
     setSelectedNodeIds([])
     setSelectedEdgeIds([])
     setActiveImageTool(null)
-    setActiveImageInteractionNodeId(null)
+    setConnectionInteractionState({ previewTargetId: null })
+    setHoverInteractionState({
+      activeMediaNodeId: null,
+      hoveredVideoNodeIds: [],
+    })
     setImageViewer(null)
     setVideoViewer(null)
     setBoardViewer(null)
-    setHoveredVideoNodeIds([])
     setPastSnapshots([])
     setFutureSnapshots([])
     setNodes(attachNodeHandlers(initialDocument.nodes, editorHandlers))
@@ -2182,8 +3490,8 @@ function FlowEditor({
   }, [initialDocument])
 
   useEffect(() => {
-    setAnytypeBinding(readAnytypeFlowBinding(flowId))
-  }, [flowId])
+    setAnytypeBinding(readAnytypeFlowBinding(activeFlowId))
+  }, [activeFlowId])
 
   useEffect(() => {
     let cancelled = false
@@ -2333,7 +3641,6 @@ function FlowEditor({
                       ...node.data,
                       assetId: asset.id,
                       imageSrc: undefined,
-                      resolvedImageSrc: asset.variants.medium,
                     },
                   }
                 : node,
@@ -2351,7 +3658,7 @@ function FlowEditor({
       return
     }
 
-    const activeNode = nodes.find((node) => node.id === imageViewer.nodeId)
+    const activeNode = nodeById.get(imageViewer.nodeId)
 
     if (!activeNode || !isImageNode(activeNode)) {
       setImageViewer(null)
@@ -2359,7 +3666,7 @@ function FlowEditor({
     }
 
     const imageData = activeNode.data as ImageNodeData
-    const nextSrc = imageData.assetId ? imageAssetMap[imageData.assetId]?.variants.full ?? imageData.resolvedImageSrc ?? imageData.imageSrc ?? '' : imageData.resolvedImageSrc ?? imageData.imageSrc ?? ''
+    const nextSrc = imageData.assetId ? imageAssetMap[imageData.assetId]?.variants.full ?? imageData.imageSrc ?? '' : imageData.imageSrc ?? ''
 
     if (!nextSrc) {
       return
@@ -2373,14 +3680,14 @@ function FlowEditor({
         title: imageData.title,
       })
     }
-  }, [imageAssetMap, imageViewer, nodes])
+  }, [imageAssetMap, imageViewer, nodeById])
 
   useEffect(() => {
     if (!videoViewer) {
       return
     }
 
-    const activeNode = nodes.find((node) => node.id === videoViewer.nodeId)
+    const activeNode = nodeById.get(videoViewer.nodeId)
 
     if (!activeNode || !isVideoNode(activeNode)) {
       setVideoViewer(null)
@@ -2388,7 +3695,7 @@ function FlowEditor({
     }
 
     const videoData = activeNode.data as VideoNodeData
-    const nextSrc = videoData.assetId ? videoObjectUrlMap[videoData.assetId] ?? '' : videoData.resolvedVideoSrc ?? ''
+    const nextSrc = videoData.assetId ? videoObjectUrlMap[videoData.assetId] ?? '' : ''
 
     if (!nextSrc) {
       setVideoViewer(null)
@@ -2413,7 +3720,7 @@ function FlowEditor({
         duration: videoData.duration,
       })
     }
-  }, [nodes, videoAssetMap, videoObjectUrlMap, videoViewer])
+  }, [nodeById, videoAssetMap, videoObjectUrlMap, videoViewer])
 
   useEffect(() => {
     if (!boardViewer) {
@@ -2445,7 +3752,19 @@ function FlowEditor({
     }
   }, [boardSummaryMap, boardViewer])
 
-  const refreshAnytypeStatus = useCallback(async () => {
+  const hasAnytypeSetup = useMemo(
+    () =>
+      anytypeBinding.syncEnabled ||
+      anytypeBinding.spaceId.trim().length > 0 ||
+      (anytypeBinding.objectId?.trim().length ?? 0) > 0,
+    [anytypeBinding],
+  )
+
+  const refreshAnytypeStatus = useCallback(async (options?: { silent?: boolean }) => {
+    if (!options?.silent) {
+      setAnytypeMessage('')
+    }
+
     try {
       const status = await getAnytypeStatus()
       setAnytypeStatus(status)
@@ -2459,144 +3778,83 @@ function FlowEditor({
     } catch (error) {
       setAnytypeStatus(null)
       setAnytypeSpaces([])
-      setAnytypeMessage(error instanceof Error ? error.message : 'Anytype bridge 不可用')
+      if (!options?.silent) {
+        setAnytypeMessage(error instanceof Error ? error.message : 'Anytype bridge 不可用')
+      }
     }
   }, [])
+
+  const anytypeStatusHint = useMemo(() => {
+    if (anytypeStatus?.connected) {
+      return `已连接 Anytype API${anytypeBinding.objectId ? ` · 对象 ${anytypeBinding.objectId}` : ''}`
+    }
+
+    if (hasAnytypeSetup) {
+      return 'Anytype 未连接。请启动 Anytype Desktop 和本地 bridge，或点击“刷新状态”。'
+    }
+
+    return 'Anytype 状态未检查。需要时点击“连接 Anytype”或“刷新状态”。'
+  }, [anytypeBinding.objectId, anytypeStatus?.connected, hasAnytypeSetup])
+
+  useEffect(() => {
+    if (isEmbedMode || isReadonly || !hasAnytypeSetup) {
+      return
+    }
+
+    void refreshAnytypeStatus({ silent: true })
+  }, [hasAnytypeSetup, isEmbedMode, isReadonly, refreshAnytypeStatus])
+
+  const refreshMiniMaxStatus = useCallback(async (options?: { silent?: boolean }) => {
+    if (!options?.silent) {
+      setMiniMaxMessage('')
+      setMiniMaxBusyAction('status')
+    }
+
+    try {
+      const status = await getMiniMaxStatus()
+      setMiniMaxStatus(status)
+
+      if (!options?.silent && !status.connected) {
+        setMiniMaxMessage(status.error ?? 'MiniMax bridge 未连接。')
+      }
+    } catch (error) {
+      setMiniMaxStatus(null)
+      if (!options?.silent) {
+        setMiniMaxMessage(error instanceof Error ? error.message : 'MiniMax bridge 不可用')
+      }
+    } finally {
+      if (!options?.silent) {
+        setMiniMaxBusyAction((current) => (current === 'status' ? null : current))
+      }
+    }
+  }, [])
+
+  const minimaxStatusHint = useMemo(() => {
+    if (minimaxStatus?.connected) {
+      return `已连接 MiniMax · 区域 ${minimaxStatus.region ?? 'unknown'}`
+    }
+
+    if (minimaxStatus?.error) {
+      return minimaxStatus.error
+    }
+
+    return 'MiniMax 状态未检查。点击“刷新状态”确认本地 bridge 和认证状态。'
+  }, [minimaxStatus?.connected, minimaxStatus?.error, minimaxStatus?.region])
 
   useEffect(() => {
     if (isEmbedMode || isReadonly) {
       return
     }
 
-    void refreshAnytypeStatus()
-  }, [isEmbedMode, isReadonly, refreshAnytypeStatus])
+    void refreshMiniMaxStatus({ silent: true })
+  }, [isEmbedMode, isReadonly, refreshMiniMaxStatus])
 
-  useEffect(() => {
-    setNodes((currentNodes) => {
-      let changed = false
+  const collapsedDescendantNodeIds = useMemo(
+    () => getCollapsedDescendantNodeIds(nodes),
+    [nodes],
+  )
 
-      const nextNodes = currentNodes.map((node) => {
-        if (isGroupNode(node)) {
-          return node
-        }
-
-        const connectionHint = node.id === connectionPreviewTargetId
-        const editableData = node.data as EditableTextNodeData
-
-        if (editableData.connectionHint === connectionHint) {
-          return node
-        }
-
-        changed = true
-        return {
-          ...node,
-          data: {
-            ...editableData,
-            connectionHint,
-          },
-        }
-      })
-
-      return changed ? nextNodes : currentNodes
-    })
-  }, [connectionPreviewTargetId])
-
-  useEffect(() => {
-    setNodes((currentNodes) => {
-      let changed = false
-
-      const nextNodes = currentNodes.map((node) => {
-        if (!isImageNode(node)) {
-          return node
-        }
-
-        const imageData = node.data as ImageNodeData
-        const imageAsset = imageData.assetId ? imageAssetMap[imageData.assetId] : null
-        const nodeSize = getNodeSize(node)
-        const nextRenderVariant = chooseImageVariant(nodeSize.width, nodeSize.height, viewportSnapshot.zoom, {
-          interactive: activeImageInteractionNodeId === node.id,
-          viewer: imageViewer?.nodeId === node.id,
-        })
-        const nextResolvedImageSrc = imageAsset?.variants[nextRenderVariant] ?? imageData.imageSrc
-        const nextAssetStatus = imageData.assetId ? (imageAsset ? 'ready' : 'loading') : imageData.imageSrc ? 'ready' : 'missing'
-        const nextActiveTool = activeImageTool?.nodeId === node.id ? activeImageTool.mode : null
-        const nextConnectionHint = node.id === connectionPreviewTargetId
-
-        if (
-          imageData.resolvedImageSrc === nextResolvedImageSrc &&
-          imageData.renderVariant === nextRenderVariant &&
-          imageData.assetStatus === nextAssetStatus &&
-          imageData.activeTool === nextActiveTool &&
-          imageData.connectionHint === nextConnectionHint
-        ) {
-          return node
-        }
-
-        changed = true
-
-        return {
-          ...node,
-          data: {
-            ...imageData,
-            resolvedImageSrc: nextResolvedImageSrc,
-            renderVariant: nextRenderVariant,
-            assetStatus: nextAssetStatus,
-            activeTool: nextActiveTool,
-            connectionHint: nextConnectionHint,
-          },
-        }
-      })
-
-      return changed ? nextNodes : currentNodes
-    })
-  }, [activeImageInteractionNodeId, activeImageTool, connectionPreviewTargetId, imageAssetMap, imageViewer?.nodeId, viewportSnapshot.zoom])
-
-  useEffect(() => {
-    setNodes((currentNodes) => {
-      let changed = false
-
-      const nextNodes = currentNodes.map((node) => {
-        if (!isVideoNode(node)) {
-          return node
-        }
-
-        const videoData = node.data as VideoNodeData
-        const videoAsset = videoData.assetId ? videoAssetMap[videoData.assetId] : null
-        const nextPosterSrc = videoAsset?.posterSrc ?? videoData.posterSrc
-        const nextResolvedVideoSrc = videoData.assetId ? videoObjectUrlMap[videoData.assetId] : videoData.resolvedVideoSrc
-        const nextConnectionHint = node.id === connectionPreviewTargetId
-        const nextAutoplayEnabled = autoplayVideoNodeIds.has(node.id)
-
-        if (
-          videoData.posterSrc === nextPosterSrc &&
-          videoData.resolvedVideoSrc === nextResolvedVideoSrc &&
-          videoData.connectionHint === nextConnectionHint &&
-          videoData.autoplayEnabled === nextAutoplayEnabled
-        ) {
-          return node
-        }
-
-        changed = true
-
-        return {
-          ...node,
-          data: {
-            ...videoData,
-            posterSrc: nextPosterSrc,
-            resolvedVideoSrc: nextResolvedVideoSrc,
-            connectionHint: nextConnectionHint,
-            autoplayEnabled: nextAutoplayEnabled,
-          },
-        }
-      })
-
-      return changed ? nextNodes : currentNodes
-    })
-  }, [autoplayVideoNodeIds, connectionPreviewTargetId, videoAssetMap, videoObjectUrlMap])
-
-  const collapsedDescendantNodeIds = useMemo(() => getCollapsedDescendantNodeIds(nodes), [nodes])
-
-  const renderedNodes = useMemo(
+  const preparedNodes = useMemo(
     () =>
       nodes.map((node) =>
         collapsedDescendantNodeIds.has(node.id)
@@ -2615,7 +3873,7 @@ function FlowEditor({
     [collapsedDescendantNodeIds, nodes],
   )
 
-  const renderedEdges = useMemo(
+  const preparedEdges = useMemo(
       () =>
         edges.map((edge) =>
           collapsedDescendantNodeIds.has(edge.source) || collapsedDescendantNodeIds.has(edge.target)
@@ -2642,29 +3900,159 @@ function FlowEditor({
     [collapsedDescendantNodeIds, edges],
   )
 
+  const viewportCulling = useMemo(
+    () =>
+      computeViewportCulling({
+        nodes: preparedNodes,
+        viewport: viewportSnapshot,
+        viewportSize: canvasViewportSize,
+        forcedVisibleNodeIds: draggedNodeIds,
+        buffer: shouldFreezeRenderedCulling ? interactionRenderShellBuffer : undefined,
+        retainedVisibleNodeIds: retainedRenderNodeIdsRef.current,
+      }),
+    [canvasViewportSize, draggedNodeIds, interactionRenderShellBuffer, preparedNodes, shouldFreezeRenderedCulling, viewportSnapshot],
+  )
+
+  const renderedNodes = useMemo(
+    () => applyDragOverlay(shouldMountAllRenderedNodes ? preparedNodes : viewportCulling.visibleNodes, interactionState.drag),
+    [interactionState.drag, preparedNodes, shouldMountAllRenderedNodes, viewportCulling.visibleNodes],
+  )
+
+  useEffect(() => {
+    retainedRenderNodeIdsRef.current = new Set(viewportCulling.visibleNodeIds)
+  }, [viewportCulling.visibleNodeIds])
+
+  useEffect(() => {
+    const nextIds = renderedNodes.map((node) => node.id)
+    const previousIds = renderedNodeIdsDebugRef.current
+    const previousSet = new Set(previousIds)
+    const nextSet = new Set(nextIds)
+    const added = nextIds.filter((id) => !previousSet.has(id))
+    const removed = previousIds.filter((id) => !nextSet.has(id))
+
+    if (added.length > 0 || removed.length > 0) {
+      recordCanvasPerformanceDiagnostic(
+        {
+          kind: 'rendered-nodes-change',
+          component: 'FlowBoardPage',
+          total: nextIds.length,
+          added,
+          removed,
+        },
+        {
+          counter: 'renderedNodeSetChanges',
+        },
+      )
+    }
+
+    renderedNodeIdsDebugRef.current = nextIds
+    renderMountedNodeIdsRef.current = nextSet
+    applyNodeVisualInteractionSnapshot(runtimeVisibleNodeIdsRef.current, nextSet)
+  }, [applyNodeVisualInteractionSnapshot, renderedNodes])
+
+  useEffect(() => {
+    if (viewportCulling.retainedNodeIds.length === 0) {
+      return
+    }
+
+    recordCanvasPerformanceDiagnostic(
+      {
+        kind: 'rendered-node-retain',
+        component: 'FlowBoardPage',
+        total: viewportCulling.retainedNodeIds.length,
+        nodeIds: viewportCulling.retainedNodeIds,
+      },
+      {
+        counter: 'renderedNodeRetains',
+      },
+    )
+  }, [viewportCulling.retainedNodeIds])
+
+  const renderedEdges = useMemo(
+    () => {
+      if (shouldFreezeRenderedEdges) {
+        return preparedEdges
+      }
+
+      return preparedEdges.filter(
+        (edge) =>
+          viewportCulling.visibleNodeIds.has(edge.source) ||
+          viewportCulling.visibleNodeIds.has(edge.target),
+      )
+    },
+    [preparedEdges, shouldFreezeRenderedEdges, viewportCulling.visibleNodeIds],
+  )
+
+  useEffect(() => {
+    const nextIds = renderedEdges.map((edge) => edge.id)
+    const previousIds = renderedEdgeIdsDebugRef.current
+    const previousSet = new Set(previousIds)
+    const nextSet = new Set(nextIds)
+    const added = nextIds.filter((id) => !previousSet.has(id))
+    const removed = previousIds.filter((id) => !nextSet.has(id))
+
+    if (added.length > 0 || removed.length > 0) {
+      recordCanvasPerformanceDiagnostic(
+        {
+          kind: 'rendered-edges-change',
+          component: 'FlowBoardPage',
+          total: nextIds.length,
+          added,
+          removed,
+        },
+        {
+          counter: 'renderedEdgeSetChanges',
+        },
+      )
+    }
+
+    renderedEdgeIdsDebugRef.current = nextIds
+  }, [renderedEdges])
+
   useEffect(() => {
     if (!activeImageTool) {
       return
     }
 
-    const activeNode = nodes.find((node) => node.id === activeImageTool.nodeId)
+    const activeNode = nodeById.get(activeImageTool.nodeId)
 
     if (!activeNode || !isImageNode(activeNode) || !selectedNodeIds.includes(activeImageTool.nodeId)) {
       setActiveImageTool(null)
     }
-  }, [activeImageTool, nodes, selectedNodeIds])
+  }, [activeImageTool, nodeById, selectedNodeIds])
 
   function restoreSnapshot(snapshot: FlowSnapshot) {
     edgeToolbarClickAnchorRef.current = null
     hasUnsavedChangesRef.current = true
+    interactionStateRef.current = { drag: null }
+    mediaPerformanceFlagsRef.current = { dragging: false, viewportMoving: false }
+    viewportZoomInteractionRef.current = false
+    exactVisibleNodeIdsRef.current = new Set()
+    coarseVisibleNodeIdsRef.current = new Set()
+    renderMountedNodeIdsRef.current = new Set()
+    runtimeVisibleNodeIdsRef.current = new Set()
+    renderedNodeIdsDebugRef.current = []
+    renderedEdgeIdsDebugRef.current = []
+    retainedRenderNodeIdsRef.current = new Set()
+    clearMediaViewportMoveEndTimer()
+    clearMediaPerformanceSettleTimer()
+    setMediaPerformancePhase('idle', snapshot.viewport.zoom)
+    clearDragRenderVerification()
     setBoardTitle(snapshot.title)
     setCanvasColor(snapshot.canvasColor)
     setNodes(attachNodeHandlers(snapshot.nodes, editorHandlers))
     setEdges(snapshot.edges)
+    setInteractionState({ drag: null })
+    setViewportZoomInteractionActive(false)
     setViewportSnapshot(snapshot.viewport)
     setSelectedNodeIds([])
     setSelectedEdgeIds([])
     setActiveImageTool(null)
+    setConnectionInteractionState({ previewTargetId: null })
+    setHoverInteractionState({
+      activeMediaNodeId: null,
+      hoveredVideoNodeIds: [],
+    })
     setImageViewer(null)
     setVideoViewer(null)
     window.requestAnimationFrame(() => {
@@ -2673,13 +4061,79 @@ function FlowEditor({
   }
 
   const handleNodesChange = useCallback((changes: NodeChange[]) => {
-    setNodes((currentNodes) =>
-      attachNodeHandlers(
-        applyNodeChanges(changes, toStoredNodes(currentNodes)) as Array<Node<StoredNodeData>>,
-        editorHandlers,
-      ),
+    const hasActiveDragInteraction = !!interactionStateRef.current.drag
+    const dragPositionChanges = changes.filter(
+      (change): change is PositionNodeChange =>
+        change.type === 'position' && (change.dragging || hasActiveDragInteraction),
     )
-  }, [attachNodeHandlers, editorHandlers, toStoredNodes])
+
+    if (dragPositionChanges.length > 0) {
+      const currentState = interactionStateRef.current
+      const currentNodeIds = currentState.drag?.nodeIds ?? []
+      let nextNodeIds = currentNodeIds
+      let nextNodeIdSet = new Set(currentNodeIds)
+      const nextNodePositions = { ...(currentState.drag?.nodePositions ?? {}) }
+      let changed = false
+
+      for (const change of dragPositionChanges) {
+        if (!change.position) {
+          continue
+        }
+
+        if (!nextNodeIdSet.has(change.id)) {
+          if (nextNodeIds === currentNodeIds) {
+            nextNodeIds = [...currentNodeIds]
+            nextNodeIdSet = new Set(nextNodeIds)
+          }
+
+          nextNodeIdSet.add(change.id)
+          nextNodeIds.push(change.id)
+          changed = true
+        }
+
+        const currentPosition = nextNodePositions[change.id]
+
+        if (
+          currentPosition &&
+          currentPosition.x === change.position.x &&
+          currentPosition.y === change.position.y
+        ) {
+          continue
+        }
+
+        nextNodePositions[change.id] = change.position
+        changed = true
+      }
+
+      if (changed) {
+        const nextState: InteractionState = {
+          ...currentState,
+          drag: {
+            nodeIds: nextNodeIds,
+            nodePositions: nextNodePositions,
+          },
+        }
+
+        interactionStateRef.current = nextState
+        updateDragRenderVerification(nextNodeIds)
+        setInteractionState(nextState)
+      }
+    }
+
+    if (hasActiveDragInteraction) {
+      return
+    }
+
+    const persistentChanges = changes.filter(
+      (change) => !(change.type === 'position' && (change.dragging || hasActiveDragInteraction)),
+    )
+
+    if (persistentChanges.length === 0) {
+      return
+    }
+
+    setNodes((currentNodes) => applyNodeChanges(persistentChanges, currentNodes))
+  }, [])
 
   const handleEdgesChange = useCallback((changes: EdgeChange[]) => {
     if (isReadonly) {
@@ -2704,7 +4158,7 @@ function FlowEditor({
     edgeToolbarClickAnchorRef.current = null
     hasUnsavedChangesRef.current = true
     pushHistory()
-    setEdges((currentEdges) => addEdge({ ...defaultEdgeOptions, ...connection }, currentEdges))
+    setEdges((currentEdges) => addEdge({ ...flowDefaultEdgeOptions, ...connection }, currentEdges))
   }, [isReadonly, pushHistory])
 
   const handleReconnect = useCallback((oldEdge: Edge, newConnection: Connection) => {
@@ -2715,7 +4169,7 @@ function FlowEditor({
     edgeToolbarClickAnchorRef.current = null
     hasUnsavedChangesRef.current = true
     pushHistory()
-    setEdges((currentEdges) => reconnectEdge(oldEdge, { ...defaultEdgeOptions, ...newConnection }, currentEdges))
+    setEdges((currentEdges) => reconnectEdge(oldEdge, { ...flowDefaultEdgeOptions, ...newConnection }, currentEdges))
   }, [isReadonly, pushHistory])
 
   const handleEdgeClick = useCallback((event: ReactMouseEvent, edge: Edge) => {
@@ -2777,7 +4231,7 @@ function FlowEditor({
       handleType: params.handleType,
       handleId: params.handleId,
     }
-    setConnectionPreviewTargetId(null)
+    setConnectionInteractionState({ previewTargetId: null })
   }, [])
 
   const onConnectionPointerMove = useEffectEvent((event: MouseEvent | TouchEvent) => {
@@ -2788,7 +4242,11 @@ function FlowEditor({
       startConfig.handleType !== 'source' ||
       !reactFlow.viewportInitialized
     ) {
-      setConnectionPreviewTargetId((currentId) => (currentId ? null : currentId))
+      setConnectionInteractionState((currentState) =>
+        currentState.previewTargetId
+          ? { previewTargetId: null }
+          : currentState,
+      )
       return
     }
 
@@ -2801,13 +4259,15 @@ function FlowEditor({
     const pointerPosition = reactFlow.screenToFlowPosition(clientPosition)
     const nearbyTarget = getNearbyConnectionTarget({
       point: pointerPosition,
-      nodes: renderedNodes,
+      nodes: preparedNodes,
       sourceNodeId: startConfig.nodeId,
     })
 
-    setConnectionPreviewTargetId((currentId) => {
+    setConnectionInteractionState((currentState) => {
       const nextId = nearbyTarget?.nodeId ?? null
-      return currentId === nextId ? currentId : nextId
+      return currentState.previewTargetId === nextId
+        ? currentState
+        : { previewTargetId: nextId }
     })
   })
 
@@ -2836,13 +4296,13 @@ function FlowEditor({
   const handleConnectEnd = useCallback((event: MouseEvent | TouchEvent) => {
     if (isReadonly) {
       connectStartRef.current = null
-      setConnectionPreviewTargetId(null)
+      setConnectionInteractionState({ previewTargetId: null })
       return
     }
 
     const startConfig = connectStartRef.current
     connectStartRef.current = null
-    setConnectionPreviewTargetId(null)
+    setConnectionInteractionState({ previewTargetId: null })
 
     if (!startConfig || startConfig.handleType !== 'source') {
       return
@@ -2853,7 +4313,7 @@ function FlowEditor({
     const droppedHandleId = droppedHandle instanceof HTMLElement ? droppedHandle.dataset.handleid : undefined
     const droppedNodeId = droppedHandle instanceof HTMLElement ? droppedHandle.dataset.nodeid : undefined
     const clientPosition = getEventClientPosition(event)
-    const sourceNode = renderedNodes.find((node) => node.id === startConfig.nodeId) ?? nodes.find((node) => node.id === startConfig.nodeId)
+    const sourceNode = preparedNodes.find((node) => node.id === startConfig.nodeId) ?? nodes.find((node) => node.id === startConfig.nodeId)
     const pointerPosition =
       clientPosition && reactFlow.viewportInitialized
         ? reactFlow.screenToFlowPosition(clientPosition)
@@ -2869,7 +4329,7 @@ function FlowEditor({
       setEdges((currentEdges) =>
         addEdge(
           {
-            ...defaultEdgeOptions,
+            ...flowDefaultEdgeOptions,
             id: `${startConfig.nodeId}-${droppedNodeId}-${nanoid(4)}`,
             source: startConfig.nodeId,
             sourceHandle: startConfig.handleId ?? undefined,
@@ -2887,7 +4347,7 @@ function FlowEditor({
       pointerPosition
         ? getNearbyConnectionTarget({
             point: pointerPosition,
-            nodes: renderedNodes,
+            nodes: preparedNodes,
             sourceNodeId: startConfig.nodeId,
           })
         : null
@@ -2897,7 +4357,7 @@ function FlowEditor({
       setEdges((currentEdges) =>
         addEdge(
           {
-            ...defaultEdgeOptions,
+            ...flowDefaultEdgeOptions,
             id: `${startConfig.nodeId}-${nearbyTarget.nodeId}-${nanoid(4)}`,
             source: startConfig.nodeId,
             sourceHandle: startConfig.handleId ?? undefined,
@@ -2972,7 +4432,7 @@ function FlowEditor({
     setEdges((currentEdges) =>
       addEdge(
         {
-          ...defaultEdgeOptions,
+          ...flowDefaultEdgeOptions,
           id: `${startConfig.nodeId}-${nextNodeId}`,
           source: startConfig.nodeId,
           sourceHandle: startConfig.handleId ?? undefined,
@@ -2984,7 +4444,7 @@ function FlowEditor({
     )
     setSelectedNodeIds([nextNodeId])
     setSelectedEdgeIds([])
-  }, [attachNodeHandlers, editorHandlers, isReadonly, nodes, pushHistory, reactFlow, renderedNodes, toStoredNodes])
+  }, [attachNodeHandlers, editorHandlers, isReadonly, nodes, preparedNodes, pushHistory, reactFlow, toStoredNodes])
 
   function handleAddNode() {
     if (isReadonly) {
@@ -3029,7 +4489,7 @@ function FlowEditor({
   }
 
   const insertBoardReferenceNode = useCallback((summary: StoredFlowSummary, position: XYPosition) => {
-    if (isReadonly || summary.id === flowId) {
+    if (isReadonly || summary.id === activeFlowId) {
       return
     }
 
@@ -3064,9 +4524,9 @@ function FlowEditor({
 
     setSelectedNodeIds([nodeId])
     setSelectedEdgeIds([])
-  }, [attachNodeHandlers, editorHandlers, flowId, isReadonly, pushHistory, toStoredNodes])
+  }, [activeFlowId, attachNodeHandlers, editorHandlers, isReadonly, pushHistory, toStoredNodes])
 
-  const insertImageNodes = useCallback((images: ClipboardImagePayload[]) => {
+  const insertImageNodes = useCallback((images: ClipboardImagePayload[], basePosition?: XYPosition) => {
     if (isReadonly || images.length === 0) {
       return
     }
@@ -3077,12 +4537,12 @@ function FlowEditor({
 
     const bounds = canvasRef.current?.getBoundingClientRect()
     const viewportCenter =
-      bounds && reactFlow.viewportInitialized
+      basePosition ?? (bounds && reactFlow.viewportInitialized
         ? reactFlow.screenToFlowPosition({
             x: bounds.left + bounds.width / 2,
             y: bounds.top + bounds.height / 2,
           })
-        : { x: 240, y: 180 }
+        : { x: 240, y: 180 })
 
     const createdNodeIds: string[] = []
 
@@ -3194,6 +4654,173 @@ function FlowEditor({
     setSelectedEdgeIds([])
   }, [attachNodeHandlers, editorHandlers, isReadonly, pushHistory, reactFlow, toStoredNodes])
 
+  const insertAudioNodes = useCallback((audios: ClipboardAudioPayload[], basePosition?: XYPosition) => {
+    if (isReadonly || audios.length === 0) {
+      return
+    }
+
+    pushHistory()
+    edgeToolbarClickAnchorRef.current = null
+    hasUnsavedChangesRef.current = true
+
+    const bounds = canvasRef.current?.getBoundingClientRect()
+    const viewportCenter =
+      basePosition ??
+      (bounds && reactFlow.viewportInitialized
+        ? reactFlow.screenToFlowPosition({
+            x: bounds.left + bounds.width / 2,
+            y: bounds.top + bounds.height / 2,
+          })
+        : { x: 320, y: 220 })
+
+    const createdNodeIds: string[] = []
+    const size = fitAudioNodeSize()
+
+    setNodes((currentNodes) =>
+      attachNodeHandlers(
+        [
+          ...toStoredNodes(currentNodes).map((node) => ({
+            ...node,
+            selected: false,
+          })),
+          ...audios.map((audio, index) => {
+            const nodeId = nanoid(8)
+            createdNodeIds.push(nodeId)
+
+            return {
+              id: nodeId,
+              type: 'audioNode',
+              position: {
+                x: viewportCenter.x + index * 38,
+                y: viewportCenter.y + index * 30,
+              },
+              style: {
+                width: size.width,
+                height: size.height,
+              },
+              selected: true,
+              data: createStoredAudioNodeData(audio.title, {
+                audioSrc: audio.audioSrc,
+                voiceId: audio.voiceId,
+                voiceOrigin: audio.voiceOrigin,
+                description: audio.description,
+                transcript: audio.transcript,
+                duration: audio.duration,
+              }),
+            }
+          }),
+        ],
+        editorHandlers,
+      ),
+    )
+
+    setSelectedNodeIds(createdNodeIds)
+    setSelectedEdgeIds([])
+  }, [attachNodeHandlers, editorHandlers, isReadonly, pushHistory, reactFlow, toStoredNodes])
+
+  const importImageFiles = useCallback(async (files: File[], basePosition?: XYPosition) => {
+    if (isReadonly) {
+      return
+    }
+
+    const candidateFiles = pickImportableImageFiles(files)
+
+    if (candidateFiles.length === 0) {
+      setLocalFileMessage('没有检测到可导入的图片文件')
+      return
+    }
+
+    const batchSignature = candidateFiles
+      .map((file) => `${file.name}:${file.size}:${file.lastModified}`)
+      .sort()
+      .join('|')
+    const now = Date.now()
+
+    if (
+      recentImageImportRef.current &&
+      recentImageImportRef.current.signature === batchSignature &&
+      now - recentImageImportRef.current.timestamp < 1200
+    ) {
+      return
+    }
+
+    recentImageImportRef.current = {
+      signature: batchSignature,
+      timestamp: now,
+    }
+
+    const settledResults = await Promise.allSettled(
+      candidateFiles.map((file, index) => createDroppedImageAsset(file, index)),
+    )
+
+    const successfulImages = settledResults
+      .filter((result): result is PromiseFulfilledResult<ClipboardImagePayload> => result.status === 'fulfilled')
+      .map((result) => result.value)
+
+    if (successfulImages.length > 0) {
+      insertImageNodes(successfulImages, basePosition)
+      setLocalFileMessage(`已导入 ${successfulImages.length} 个图片节点`)
+      return
+    }
+
+    const firstFailure = settledResults.find((result) => result.status === 'rejected')
+    setLocalFileMessage(
+      firstFailure && firstFailure.status === 'rejected' && firstFailure.reason instanceof Error
+        ? firstFailure.reason.message
+        : '图片导入失败',
+    )
+  }, [insertImageNodes, isReadonly])
+
+  const importImageUrls = useCallback(async (urls: string[], basePosition?: XYPosition) => {
+    if (isReadonly) {
+      return
+    }
+
+    const candidateUrls = Array.from(new Set(urls.filter((url) => url.trim().length > 0)))
+
+    if (candidateUrls.length === 0) {
+      setLocalFileMessage('没有检测到可导入的网页图片')
+      return
+    }
+
+    const batchSignature = candidateUrls.slice().sort().join('|')
+    const now = Date.now()
+
+    if (
+      recentImageImportRef.current &&
+      recentImageImportRef.current.signature === batchSignature &&
+      now - recentImageImportRef.current.timestamp < 1200
+    ) {
+      return
+    }
+
+    recentImageImportRef.current = {
+      signature: batchSignature,
+      timestamp: now,
+    }
+
+    const settledResults = await Promise.allSettled(
+      candidateUrls.map((url, index) => createDraggedImageAssetFromUrl(url, index)),
+    )
+
+    const successfulImages = settledResults
+      .filter((result): result is PromiseFulfilledResult<ClipboardImagePayload> => result.status === 'fulfilled')
+      .map((result) => result.value)
+
+    if (successfulImages.length > 0) {
+      insertImageNodes(successfulImages, basePosition)
+      setLocalFileMessage(`已导入 ${successfulImages.length} 个网页图片节点`)
+      return
+    }
+
+    const firstFailure = settledResults.find((result) => result.status === 'rejected')
+    setLocalFileMessage(
+      firstFailure && firstFailure.status === 'rejected' && firstFailure.reason instanceof Error
+        ? firstFailure.reason.message
+        : '网页图片导入失败',
+    )
+  }, [insertImageNodes, isReadonly])
+
   const importVideoFiles = useCallback(async (files: File[], basePosition?: XYPosition) => {
     if (isReadonly) {
       return
@@ -3254,8 +4881,12 @@ function FlowEditor({
 
     const hasBoardPayload = event.dataTransfer.types.includes(boardDragMimeType)
     const hasVideoPayload = getVideoDragPayload(event.dataTransfer.items, event.dataTransfer.files).length > 0
+    const hasImagePayload =
+      getImageDragPayload(event.dataTransfer.items, event.dataTransfer.files).length > 0 ||
+      event.dataTransfer.types.includes('text/uri-list') ||
+      event.dataTransfer.types.includes('text/html')
 
-    if (!hasBoardPayload && !hasVideoPayload) {
+    if (!hasBoardPayload && !hasVideoPayload && !hasImagePayload) {
       return
     }
 
@@ -3268,20 +4899,25 @@ function FlowEditor({
       return
     }
 
-    const rawDroppedFiles = getDroppedFiles(event.dataTransfer.items, event.dataTransfer.files)
-    const droppedFiles = getVideoDragPayload(event.dataTransfer.items, event.dataTransfer.files)
-    const candidateFiles = droppedFiles.length > 0 ? droppedFiles : rawDroppedFiles
+    const droppedVideoFiles = getVideoDragPayload(event.dataTransfer.items, event.dataTransfer.files)
+    const droppedImageFiles = getImageDragPayload(event.dataTransfer.items, event.dataTransfer.files)
+    const draggedImageUrls = droppedImageFiles.length === 0 ? getDraggedImageUrls(event.dataTransfer) : []
     const droppedBoardId = event.dataTransfer.getData(boardDragMimeType)
 
-    if (!droppedBoardId && candidateFiles.length === 0) {
+    if (!droppedBoardId && droppedVideoFiles.length === 0 && droppedImageFiles.length === 0 && draggedImageUrls.length === 0) {
       return
     }
 
     event.preventDefault()
     event.stopPropagation()
 
-    if (candidateFiles.length > 0) {
-      const dropSignature = candidateFiles
+    const dropPosition = reactFlow.screenToFlowPosition({
+      x: event.clientX,
+      y: event.clientY,
+    })
+
+    if (droppedVideoFiles.length > 0) {
+      const dropSignature = droppedVideoFiles
         .map((file) => `${file.name}:${file.size}:${file.lastModified}`)
         .sort()
         .join('|')
@@ -3300,12 +4936,46 @@ function FlowEditor({
         timestamp: now,
       }
 
-      const dropPosition = reactFlow.screenToFlowPosition({
-        x: event.clientX,
-        y: event.clientY,
-      })
+      void importVideoFiles(droppedVideoFiles, dropPosition)
+    } else if (droppedImageFiles.length > 0) {
+      const dropSignature = droppedImageFiles
+        .map((file) => `${file.name}:${file.size}:${file.lastModified}`)
+        .sort()
+        .join('|')
+      const now = Date.now()
 
-      void importVideoFiles(candidateFiles, dropPosition)
+      if (
+        recentCanvasDropRef.current &&
+        recentCanvasDropRef.current.signature === dropSignature &&
+        now - recentCanvasDropRef.current.timestamp < 1200
+      ) {
+        return
+      }
+
+      recentCanvasDropRef.current = {
+        signature: dropSignature,
+        timestamp: now,
+      }
+
+      void importImageFiles(droppedImageFiles, dropPosition)
+    } else if (draggedImageUrls.length > 0) {
+      const dropSignature = draggedImageUrls.slice().sort().join('|')
+      const now = Date.now()
+
+      if (
+        recentCanvasDropRef.current &&
+        recentCanvasDropRef.current.signature === dropSignature &&
+        now - recentCanvasDropRef.current.timestamp < 1200
+      ) {
+        return
+      }
+
+      recentCanvasDropRef.current = {
+        signature: dropSignature,
+        timestamp: now,
+      }
+
+      void importImageUrls(draggedImageUrls, dropPosition)
     }
 
     if (!droppedBoardId) {
@@ -3314,17 +4984,12 @@ function FlowEditor({
 
     const summary = boardSummaryMap[droppedBoardId]
 
-    if (!summary || summary.id === flowId) {
+    if (!summary || summary.id === activeFlowId) {
       return
     }
 
-    const nextPosition = reactFlow.screenToFlowPosition({
-      x: event.clientX,
-      y: event.clientY,
-    })
-
-    insertBoardReferenceNode(summary, nextPosition)
-  }, [boardSummaryMap, flowId, importVideoFiles, insertBoardReferenceNode, isReadonly, reactFlow])
+    insertBoardReferenceNode(summary, dropPosition)
+  }, [activeFlowId, boardSummaryMap, importImageFiles, importImageUrls, importVideoFiles, insertBoardReferenceNode, isReadonly, reactFlow])
 
   const handleWindowFileDragOver = useEffectEvent((event: DragEvent) => {
     if (isReadonly) {
@@ -3511,6 +5176,59 @@ function FlowEditor({
     }
 
     const selectedSet = new Set(selectedNodeIds)
+    const selectedChildNodes = nodes.filter((node) => {
+      if (!selectedSet.has(node.id) || !isEditableNode(node) || !node.parentNode) {
+        return false
+      }
+
+      return nodes.some((candidate) => candidate.id === node.parentNode && isGroupNode(candidate))
+    })
+
+    if (selectedChildNodes.length > 0) {
+      pushHistory()
+      edgeToolbarClickAnchorRef.current = null
+      hasUnsavedChangesRef.current = true
+
+      const nodeMap = new Map(nodes.map((node) => [node.id, node]))
+      const releasedNodeIds: string[] = []
+      const nextNodes = toStoredNodes(nodes).map((node) => {
+        if (!selectedSet.has(node.id) || !node.parentNode || !isEditableNode(node)) {
+          return {
+            ...node,
+            selected: false,
+          }
+        }
+
+        const parentGroupExists = nodes.some((candidate) => candidate.id === node.parentNode && isGroupNode(candidate))
+
+        if (!parentGroupExists) {
+          return {
+            ...node,
+            selected: false,
+          }
+        }
+
+        const absolutePosition = getAbsoluteNodePosition(node, nodeMap)
+        releasedNodeIds.push(node.id)
+
+        return {
+          ...node,
+          parentNode: undefined,
+          extent: undefined,
+          expandParent: undefined,
+          zIndex: undefined,
+          selected: true,
+          position: absolutePosition,
+        }
+      })
+
+      const parentGroupIds = new Set(selectedChildNodes.map((node) => node.parentNode).filter((value): value is string => !!value))
+      setNodes(attachNodeHandlers(fitGroupsAroundChildren(nextNodes, parentGroupIds), editorHandlers))
+      setSelectedNodeIds(releasedNodeIds)
+      setSelectedEdgeIds([])
+      return
+    }
+
     const groupIds = new Set(
       nodes
         .filter((node) => selectedSet.has(node.id) && isGroupNode(node))
@@ -3690,15 +5408,21 @@ function FlowEditor({
     setEdgeToolbar(null)
   }
 
-  const buildDocument = useCallback((updatedAt = new Date().toISOString()): StoredFlowDocument => ({
-    id: flowId,
-    title: boardTitle.trim() || initialDocument.title,
-    updatedAt,
-    canvasColor,
-    nodes: toStoredNodes(nodes),
-    edges,
-    viewport: viewportSnapshot,
-  }), [boardTitle, canvasColor, edges, flowId, initialDocument.title, nodes, toStoredNodes, viewportSnapshot])
+  const buildDocument = useCallback((updatedAt = new Date().toISOString()): StoredFlowDocument | null => {
+    if (!hasActiveBoard) {
+      return null
+    }
+
+    return {
+      id: activeFlowId,
+      title: boardTitle.trim() || initialDocument.title,
+      updatedAt,
+      canvasColor,
+      nodes: storedCanvasNodes,
+      edges,
+      viewport: viewportSnapshot,
+    }
+  }, [activeFlowId, boardTitle, canvasColor, edges, hasActiveBoard, initialDocument.title, storedCanvasNodes, viewportSnapshot])
 
   const buildPortableFlowFile = useCallback(async (document: StoredFlowDocument): Promise<PortableFlowFile> => ({
     format: 'role-flow-file-v2',
@@ -3707,70 +5431,151 @@ function FlowEditor({
     videoAssets: await exportVideoAssetBundle(collectDocumentVideoAssetIds(document)),
   }), [])
 
-  const resolveWorkspaceFileHandle = useCallback(async (
-    directoryHandle: FileSystemDirectoryHandle,
-    document: StoredFlowDocument,
-  ) => {
-    return directoryHandle.getFileHandle(getSuggestedFlowFileName(document), { create: true })
-  }, [])
+  const buildProjectSnapshot = useCallback((document?: StoredFlowDocument | null) => (
+    buildFlowProjectSnapshot({
+      projectId,
+      projectTitle,
+      lastFlowId: hasActiveBoard ? activeFlowId : undefined,
+      currentDocument: document ?? undefined,
+      summaries: boardSummaries,
+      folders: flowFolders,
+    })
+  ), [activeFlowId, boardSummaries, flowFolders, hasActiveBoard, projectId, projectTitle])
 
-  useEffect(() => {
-    if (isReadonly || localFileHandle || !workspaceDirectoryHandle || autoCreatedWorkspaceFileRef.current === flowId) {
+  const buildProjectDocuments = useCallback((currentDocument?: StoredFlowDocument | null) => {
+    const activeDocument = currentDocument ?? buildDocument()
+    const documents = boardSummaries
+      .map((summary) => (summary.id === activeDocument?.id ? activeDocument : getFlowDocument(summary.id)))
+      .filter((document): document is StoredFlowDocument => !!document)
+
+    if (activeDocument && !documents.some((document) => document.id === activeDocument.id)) {
+      documents.unshift(activeDocument)
+    }
+
+    return documents
+  }, [boardSummaries, buildDocument])
+
+  const applyLoadedProjectDirectory = useCallback(async (
+    loadedProject: Awaited<ReturnType<typeof loadProjectFromDirectory>> | Awaited<ReturnType<typeof initializeProjectDirectory>>,
+    directoryHandle: FileSystemDirectoryHandle,
+    options?: { message?: string; preferredFlowId?: string },
+  ) => {
+    if (loadedProject.imageAssets.length > 0) {
+      const normalizedAssets = await importImageAssetBundle(loadedProject.imageAssets)
+      setImageAssetMap((currentMap) => ({
+        ...currentMap,
+        ...Object.fromEntries(normalizedAssets.map((asset) => [asset.id, asset])),
+      }))
+    }
+
+    if (loadedProject.videoAssets.length > 0) {
+      await importVideoAssetBundle(loadedProject.videoAssets)
+      const storedVideoAssets = await getVideoAssets(loadedProject.videoAssets.map((asset) => asset.id))
+      setVideoAssetMap((currentMap) => ({
+        ...currentMap,
+        ...storedVideoAssets,
+      }))
+    }
+
+    onDirectoryRuntimeLoad?.({
+      boardRuntimeById: Object.fromEntries(
+        loadedProject.snapshot.boards.map((board) => [
+          board.document.id,
+          {
+            doc: board.document,
+            dirty: false,
+            lastSavedAt: Number.isFinite(Date.parse(board.document.updatedAt))
+              ? Date.parse(board.document.updatedAt)
+              : undefined,
+          },
+        ]),
+      ),
+      boardPathById: loadedProject.boardPathMap,
+    })
+    onProjectSnapshotReplace?.(loadedProject.snapshot)
+    await setWorkspaceDirectoryHandle(directoryHandle)
+    await setProjectFileHandle(loadedProject.manifestHandle)
+    await setRecentProjectDirectoryHandle(loadedProject.snapshot.id, directoryHandle)
+    await setRecentProjectFileHandle(loadedProject.snapshot.id, loadedProject.manifestHandle)
+
+    const nextPathLabel = buildLinkedFileLabel(WHITEBOARD_PROJECT_MANIFEST_FILENAME, directoryHandle.name)
+    const nextFlowId =
+      options?.preferredFlowId ||
+      loadedProject.snapshot.lastFlowId ||
+      loadedProject.snapshot.boards[0]?.document.id ||
+      activeFlowId
+
+    autoCreatedWorkspaceFileRef.current = loadedProject.snapshot.id
+    hasUnsavedChangesRef.current = false
+    setWorkspaceDirectoryHandleState(directoryHandle)
+    setWorkspaceDirectoryName(directoryHandle.name)
+    setProjectId(loadedProject.snapshot.id)
+    setProjectTitle(loadedProject.snapshot.title)
+    setLocalFileHandleState(loadedProject.manifestHandle)
+    setLocalFileName(nextPathLabel)
+    setLocalFilePathLabel(nextPathLabel)
+    setLastSavedAt(loadedProject.snapshot.updatedAt)
+    setLastSaveMode('manual')
+    onLocalFileStateChange?.({
+      projectId: loadedProject.snapshot.id,
+      fileName: nextPathLabel,
+      lastFlowId: nextFlowId,
+    })
+    setLocalFileMessage(options?.message ?? `已打开项目目录：${directoryHandle.name}`)
+    if (onNavigateToBoard) {
+      onNavigateToBoard(nextFlowId ?? null, true)
       return
     }
 
+    const nextUrl = new URL(window.location.href)
+
+    if (nextFlowId) {
+      nextUrl.searchParams.set('id', nextFlowId)
+    } else {
+      nextUrl.searchParams.delete('id')
+    }
+
+    nextUrl.searchParams.delete('embed')
+    nextUrl.searchParams.delete('readonly')
+    window.location.assign(nextUrl.toString())
+  }, [activeFlowId, onDirectoryRuntimeLoad, onLocalFileStateChange, onNavigateToBoard, onProjectSnapshotReplace])
+
+  useEffect(() => {
+    if (!workspaceDirectoryHandle || projectRuntimeMode === 'directory') {
+      return
+    }
+
+    const restoredDirectoryHandle = workspaceDirectoryHandle
     let cancelled = false
-    const directoryHandle = workspaceDirectoryHandle
 
-    async function ensureWorkspaceFileExists() {
-      const document = buildDocument()
-
+    async function restoreLinkedDirectoryProject() {
       try {
-        if (!(await canWriteToDirectoryHandle(directoryHandle))) {
-          return
-        }
-
-        const fileHandle = await resolveWorkspaceFileHandle(directoryHandle, document)
+        const loadedProject = await loadProjectFromDirectory(restoredDirectoryHandle)
 
         if (cancelled) {
           return
         }
 
-        const payload = JSON.stringify(await buildPortableFlowFile(document), null, 2)
-        await writeDocumentToHandle(fileHandle, payload)
-        await setLocalFlowFileHandle(flowId, fileHandle)
-
-        if (cancelled) {
-          return
+        await applyLoadedProjectDirectory(loadedProject, restoredDirectoryHandle, {
+          message: '',
+        })
+      } catch (error) {
+        if (!cancelled) {
+          setLocalFileMessage(error instanceof Error ? error.message : '恢复项目目录失败')
         }
-
-        autoCreatedWorkspaceFileRef.current = flowId
-        setLocalFileHandleState(fileHandle)
-
-        try {
-          const file = await fileHandle.getFile()
-          setLocalFileName(file.name)
-          setLocalFilePathLabel(buildLinkedFileLabel(file.name, directoryHandle.name))
-        } catch {
-          const fallbackName = getSuggestedFlowFileName(document)
-          setLocalFileName(fallbackName)
-          setLocalFilePathLabel(buildLinkedFileLabel(fallbackName, directoryHandle.name))
-        }
-      } catch {
-        autoCreatedWorkspaceFileRef.current = null
       }
     }
 
-    void ensureWorkspaceFileExists()
+    void restoreLinkedDirectoryProject()
 
     return () => {
       cancelled = true
     }
-  }, [buildDocument, buildPortableFlowFile, flowId, isReadonly, localFileHandle, resolveWorkspaceFileHandle, workspaceDirectoryHandle])
+  }, [applyLoadedProjectDirectory, projectRuntimeMode, workspaceDirectoryHandle])
 
   const persistDocument = useCallback((document: StoredFlowDocument) => {
     const saveMode: 'manual' | 'auto' = 'manual'
-    writeFlowDocument(document)
+    setFlowDocument(document.id, document)
     lastPersistedSignatureRef.current = getDocumentSignature(document)
     hasUnsavedChangesRef.current = false
     setLastSavedAt(document.updatedAt)
@@ -3779,7 +5584,7 @@ function FlowEditor({
   }, [onDocumentPersist])
 
   const persistDocumentWithMode = useCallback((document: StoredFlowDocument, saveMode: 'manual' | 'auto') => {
-    writeFlowDocument(document)
+    setFlowDocument(document.id, document)
     lastPersistedSignatureRef.current = getDocumentSignature(document)
     hasUnsavedChangesRef.current = false
     setLastSavedAt(document.updatedAt)
@@ -3810,7 +5615,7 @@ function FlowEditor({
     })
   }
 
-  async function exportPngFile(filename = `${flowId}.png`) {
+  async function exportPngFile(filename = `${activeFlowId || 'whiteboard'}.png`) {
     const pngUrl = await generatePngDataUrl()
 
     if (!pngUrl) {
@@ -3831,7 +5636,273 @@ function FlowEditor({
 
   function updateAnytypeBinding(nextBinding: AnytypeFlowBinding) {
     setAnytypeBinding(nextBinding)
-    writeAnytypeFlowBinding(flowId, nextBinding)
+    if (hasActiveBoard) {
+      writeAnytypeFlowBinding(activeFlowId, nextBinding)
+    }
+  }
+
+  function getMiniMaxPromptValue() {
+    const directPrompt = minimaxPromptDraft.trim()
+
+    if (directPrompt) {
+      return directPrompt
+    }
+
+    return selectedTextPrompt.trim()
+  }
+
+  async function handleMiniMaxFillFromSelection() {
+    if (!selectedTextPrompt.trim()) {
+      setMiniMaxMessage('先选中一个文本节点，或直接输入提示词。')
+      return
+    }
+
+    setMiniMaxPromptDraft(selectedTextPrompt)
+    setMiniMaxVoiceDesignPrompt((currentValue) => currentValue.trim() ? currentValue : selectedTextPrompt)
+    setMiniMaxMessage('已读取当前选中文本。')
+  }
+
+  async function handleMiniMaxRewritePrompt() {
+    const sourcePrompt = getMiniMaxPromptValue()
+
+    if (!sourcePrompt) {
+      setMiniMaxMessage('请输入提示词，或先选中文本节点。')
+      return
+    }
+
+    setMiniMaxBusyAction('text')
+    setMiniMaxMessage('')
+
+    try {
+      const result = await generateMiniMaxText({
+        prompt: `请把下面内容整理成适合图片和视频生成的中文提示词，保留核心主体、环境、镜头和风格信息，直接输出优化后的提示词，不要加解释：\n\n${sourcePrompt}`,
+      })
+      setMiniMaxPromptDraft(result.text.trim())
+      setMiniMaxMessage('MiniMax 已优化提示词。')
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : 'MiniMax 提示词优化失败')
+    } finally {
+      setMiniMaxBusyAction(null)
+    }
+  }
+
+  async function handleMiniMaxGenerateImage() {
+    if (isReadonly) {
+      return
+    }
+
+    const prompt = getMiniMaxPromptValue()
+
+    if (!prompt) {
+      setMiniMaxMessage('请输入提示词，或先选中文本节点。')
+      return
+    }
+
+    setMiniMaxBusyAction('image')
+    setMiniMaxMessage('')
+
+    try {
+      const result = await generateMiniMaxImage({
+        prompt,
+        size: '1536x1024',
+      })
+      const blob = await fetchBridgeBlob(result.asset.url, {
+        fallbackMimeType: result.asset.mimeType ?? 'image/png',
+      })
+      const asset = await createImageAssetFromFile(blob, {
+        mimeType: blob.type || result.asset.mimeType || 'image/png',
+      })
+
+      insertImageNodes([
+        {
+          assetId: asset.id,
+          naturalWidth: asset.naturalWidth,
+          naturalHeight: asset.naturalHeight,
+          title: buildMiniMaxNodeTitle(prompt, 'MiniMax 图片'),
+        },
+      ])
+      setMiniMaxMessage('MiniMax 图片已插入画布。')
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : 'MiniMax 图片生成失败')
+    } finally {
+      setMiniMaxBusyAction(null)
+    }
+  }
+
+  async function handleMiniMaxGenerateVideo() {
+    if (isReadonly) {
+      return
+    }
+
+    const prompt = getMiniMaxPromptValue()
+
+    if (!prompt) {
+      setMiniMaxMessage('请输入提示词，或先选中文本节点。')
+      return
+    }
+
+    setMiniMaxBusyAction('video')
+    setMiniMaxMessage('')
+
+    try {
+      const result = await generateMiniMaxVideo({
+        prompt,
+        model: minimaxStatus?.defaultVideoModel ?? undefined,
+      })
+      const blob = await fetchBridgeBlob(result.asset.url, {
+        fallbackMimeType: result.asset.mimeType ?? 'video/mp4',
+      })
+      const asset = await createVideoAssetFromFile(blob, {
+        mimeType: blob.type || result.asset.mimeType || 'video/mp4',
+      })
+
+      insertVideoNodes([
+        {
+          assetId: asset.id,
+          posterSrc: asset.posterSrc,
+          naturalWidth: asset.naturalWidth,
+          naturalHeight: asset.naturalHeight,
+          duration: asset.duration,
+          title: buildMiniMaxNodeTitle(prompt, 'MiniMax 视频'),
+        },
+      ])
+      setMiniMaxMessage('MiniMax 视频已插入画布。')
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : 'MiniMax 视频生成失败')
+    } finally {
+      setMiniMaxBusyAction(null)
+    }
+  }
+
+  async function handleMiniMaxVoiceCloneFileChange(file: File | null) {
+    if (!file) {
+      return
+    }
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file)
+      setMiniMaxVoiceCloneSource({
+        fileName: file.name || 'voice-sample.wav',
+        dataUrl,
+      })
+      setMiniMaxMessage(`已载入克隆参考音频：${file.name || 'voice-sample.wav'}`)
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : '读取克隆参考音频失败')
+    }
+  }
+
+  async function handleMiniMaxDesignVoiceNode() {
+    const prompt = minimaxVoiceDesignPrompt.trim() || getMiniMaxPromptValue()
+    const previewText = minimaxVoicePreviewText.trim()
+
+    if (!prompt || !previewText) {
+      setMiniMaxMessage('请输入声音设计描述和试听文本。')
+      return
+    }
+
+    setMiniMaxBusyAction('design-voice')
+    setMiniMaxMessage('')
+
+    try {
+      const result = await designMiniMaxVoice({
+        prompt,
+        previewText,
+      })
+
+      insertAudioNodes([
+        {
+          title: buildMiniMaxNodeTitle(prompt, 'MiniMax 声音设计'),
+          audioSrc: result.audio.url,
+          voiceId: result.voiceId,
+          voiceOrigin: 'design',
+          description: prompt,
+          transcript: previewText,
+        },
+      ])
+      setMiniMaxMessage('声音设计节点已插入画布。')
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : '声音设计失败')
+    } finally {
+      setMiniMaxBusyAction(null)
+    }
+  }
+
+  async function handleMiniMaxCloneVoiceNode() {
+    const previewText = minimaxVoicePreviewText.trim()
+    const voiceId = minimaxVoiceCloneIdDraft.trim()
+
+    if (!minimaxVoiceCloneSource || !previewText) {
+      setMiniMaxMessage('请先选择克隆参考音频，并填写试听文本。')
+      return
+    }
+
+    setMiniMaxBusyAction('clone-voice')
+    setMiniMaxMessage('')
+
+    try {
+      const result = await cloneMiniMaxVoice({
+        sourceAudioDataUrl: minimaxVoiceCloneSource.dataUrl,
+        sourceFileName: minimaxVoiceCloneSource.fileName,
+        previewText,
+        voiceId: voiceId || undefined,
+      })
+
+      insertAudioNodes([
+        {
+          title: buildMiniMaxNodeTitle(voiceId || minimaxVoiceCloneSource.fileName, 'MiniMax 声音克隆'),
+          audioSrc: result.audio?.url,
+          voiceId: result.voiceId,
+          voiceOrigin: 'clone',
+          description: `参考音频：${minimaxVoiceCloneSource.fileName}`,
+          transcript: previewText,
+        },
+      ])
+      setMiniMaxVoiceCloneIdDraft(result.voiceId)
+      setMiniMaxMessage('声音克隆节点已插入画布。')
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : '声音克隆失败')
+    } finally {
+      setMiniMaxBusyAction(null)
+    }
+  }
+
+  async function handleMiniMaxSynthesizeSpeechNode() {
+    const voiceId =
+      minimaxVoiceCloneIdDraft.trim() ||
+      selectedAudioNode?.data.voiceId?.trim() ||
+      ''
+    const speechText = minimaxSpeechTextDraft.trim()
+
+    if (!voiceId || !speechText) {
+      setMiniMaxMessage('请输入 voice_id 和要合成的文本，或先选中一个带 voice_id 的音频节点。')
+      return
+    }
+
+    setMiniMaxBusyAction('speech')
+    setMiniMaxMessage('')
+
+    try {
+      const result = await synthesizeMiniMaxSpeech({
+        text: speechText,
+        voiceId,
+      })
+
+      insertAudioNodes([
+        {
+          title: buildMiniMaxNodeTitle(speechText, 'MiniMax 语音'),
+          audioSrc: result.audio.url,
+          voiceId,
+          voiceOrigin: 'synthesize',
+          description: `由 voice_id ${voiceId} 合成`,
+          transcript: speechText,
+        },
+      ])
+      setMiniMaxMessage('语音合成节点已插入画布。')
+    } catch (error) {
+      setMiniMaxMessage(error instanceof Error ? error.message : '语音合成失败')
+    } finally {
+      setMiniMaxBusyAction(null)
+    }
   }
 
   async function handleAnytypeConnect() {
@@ -3863,7 +5934,7 @@ function FlowEditor({
     }
 
     const result = await syncFlowToAnytype({
-      flowId,
+      flowId: activeFlowId,
       title: document.title,
       directUrl,
       embedUrl: editableEmbedUrl,
@@ -3890,6 +5961,10 @@ function FlowEditor({
 
     try {
       const document = buildDocument()
+      if (!document) {
+        setAnytypeMessage('当前没有可同步的白板。')
+        return
+      }
       persistDocument(document)
       const previewImageDataUrl = await generatePngDataUrl()
       await handleAnytypeSync(document, previewImageDataUrl)
@@ -3913,12 +5988,12 @@ function FlowEditor({
         window.clearTimeout(autosaveTimerRef.current)
         autosaveTimerRef.current = null
       }
-      await persistFlowToLinkedFile({
+      await persistProjectToLinkedFile({
         mode: 'manual',
       })
 
       let previewImageDataUrl: string | null = null
-      if (anytypeBinding.syncEnabled && anytypeStatus?.connected) {
+      if (document && anytypeBinding.syncEnabled && anytypeStatus?.connected) {
         try {
           previewImageDataUrl = await generatePngDataUrl()
           await handleAnytypeSync(document, previewImageDataUrl)
@@ -3932,26 +6007,14 @@ function FlowEditor({
   }
 
   function handleExportJson() {
-    downloadJson(buildDocument())
-  }
+    const document = buildDocument()
 
-  async function canWriteToFileHandle(handle: FileSystemFileHandle) {
-    try {
-      const permissionHandle = handle as FileSystemFileHandle & {
-        queryPermission?: (descriptor: { mode: 'readwrite' }) => Promise<PermissionState>
-        requestPermission?: (descriptor: { mode: 'readwrite' }) => Promise<PermissionState>
-      }
-      const permissionState = await permissionHandle.queryPermission?.({ mode: 'readwrite' })
-
-      if (permissionState === 'granted') {
-        return true
-      }
-
-      const nextPermissionState = await permissionHandle.requestPermission?.({ mode: 'readwrite' })
-      return nextPermissionState === 'granted'
-    } catch {
-      return false
+    if (!document) {
+      setLocalFileMessage('当前没有可导出的白板。')
+      return
     }
+
+    downloadJson(document)
   }
 
   async function canWriteToDirectoryHandle(handle: FileSystemDirectoryHandle) {
@@ -3983,120 +6046,19 @@ function FlowEditor({
     return `${sanitizeFilename(document.title || document.id)}-${document.id}.roleflow.json`
   }
 
-  const ensureLocalFileHandle = useCallback(async (
-    document: StoredFlowDocument,
-    options?: {
-      saveAs?: boolean
-      preferWorkspaceDirectory?: boolean
-    },
-  ) => {
-    const pickerWindow = window as FilePickerWindow
-    let fileHandle = options?.saveAs ? null : localFileHandle
-    let source: LinkedFileSource = fileHandle ? 'linked' : null
-
-    if (fileHandle && !(await canWriteToFileHandle(fileHandle))) {
-      fileHandle = null
-      source = null
-    }
-
-    if (!fileHandle && options?.saveAs !== true && options?.preferWorkspaceDirectory !== false && workspaceDirectoryHandle) {
-      if (await canWriteToDirectoryHandle(workspaceDirectoryHandle)) {
-        fileHandle = await resolveWorkspaceFileHandle(workspaceDirectoryHandle, document)
-        await setLocalFlowFileHandle(flowId, fileHandle)
-        source = 'workspace'
-      }
-    }
-
-    if (!fileHandle && pickerWindow.showSaveFilePicker) {
-      fileHandle = await pickerWindow.showSaveFilePicker({
-        suggestedName: getSuggestedFlowFileName(document),
-        types: [
-          {
-            description: 'Flow Board JSON',
-            accept: {
-              'application/json': ['.json', '.roleflow.json'],
-            },
-          },
-        ],
-      })
-
-      await setLocalFlowFileHandle(flowId, fileHandle)
-      source = 'picker'
-    }
-
-    return {
-      fileHandle,
-      source,
-    }
-  }, [flowId, localFileHandle, resolveWorkspaceFileHandle, workspaceDirectoryHandle])
-
   async function handleSaveToLocalFile() {
-    await persistFlowToLinkedFile({
+    await persistProjectToLinkedFile({
       mode: 'manual',
     })
   }
 
-  const persistFlowToLinkedFile = useCallback(async (options?: { saveAs?: boolean; mode?: 'manual' | 'auto' }) => {
-    const document = buildDocument()
-    const suggestedName = getSuggestedFlowFileName(document)
-
-    try {
-      persistDocument(document)
-      const payload = JSON.stringify(await buildPortableFlowFile(document), null, 2)
-      const { fileHandle, source } = await ensureLocalFileHandle(document, {
-        saveAs: options?.saveAs,
-        preferWorkspaceDirectory: options?.saveAs ? false : undefined,
-      })
-
-      if (fileHandle) {
-        await writeDocumentToHandle(fileHandle, payload)
-        setLocalFileHandleState(fileHandle)
-        hasUnsavedChangesRef.current = false
-        setLastSaveMode(options?.mode ?? 'manual')
-        setLastSavedAt(document.updatedAt)
-
-        try {
-          const file = await fileHandle.getFile()
-          setLocalFileName(file.name)
-          const nextPathLabel = source === 'workspace'
-            ? buildLinkedFileLabel(file.name, workspaceDirectoryName || undefined)
-            : (source === 'linked' && localFilePathLabel ? localFilePathLabel : file.name)
-          setLocalFilePathLabel(nextPathLabel)
-          setLocalFileMessage(`已保存到：${nextPathLabel}`)
-        } catch {
-          const nextPathLabel = source === 'workspace'
-            ? buildLinkedFileLabel(suggestedName, workspaceDirectoryName || undefined)
-            : (source === 'linked' && localFilePathLabel ? localFilePathLabel : suggestedName)
-          setLocalFilePathLabel(nextPathLabel)
-          setLocalFileMessage(`已保存到：${nextPathLabel}`)
-        }
-      } else {
-        const blob = new Blob([payload], { type: 'application/json' })
-        const url = URL.createObjectURL(blob)
-        downloadFile(url, suggestedName)
-        window.setTimeout(() => URL.revokeObjectURL(url), 0)
-        setLocalFileHandleState(null)
-        setLocalFileName('')
-        setLocalFilePathLabel('')
-        await deleteLocalFlowFileHandle(flowId)
-        setLocalFileMessage(`已导出本地文件：${suggestedName}`)
-      }
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        return
-      }
-
-      setLocalFileMessage(error instanceof Error ? error.message : '保存本地文件失败')
-    }
-  }, [buildDocument, buildPortableFlowFile, ensureLocalFileHandle, flowId, localFilePathLabel, persistDocument, workspaceDirectoryName])
-
-  async function handleChooseWorkspaceDirectory() {
+  const selectWorkspaceDirectory = useCallback(async (options?: { announce?: boolean }) => {
     try {
       const pickerWindow = window as FilePickerWindow
 
       if (!pickerWindow.showDirectoryPicker) {
         setLocalFileMessage('当前浏览器不支持目录选择')
-        return
+        return null
       }
 
       const directoryHandle = await pickerWindow.showDirectoryPicker({
@@ -4105,23 +6067,203 @@ function FlowEditor({
 
       if (!(await canWriteToDirectoryHandle(directoryHandle))) {
         setLocalFileMessage('目录未授予写入权限')
-        return
+        return null
       }
 
       await setWorkspaceDirectoryHandle(directoryHandle)
       setWorkspaceDirectoryHandleState(directoryHandle)
       setWorkspaceDirectoryName(directoryHandle.name)
-      setLocalFileMessage(`已设置工作目录：${directoryHandle.name}`)
+      if (options?.announce !== false) {
+        setLocalFileMessage(`已设置工作目录：${directoryHandle.name}`)
+      }
+      return directoryHandle
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return null
+      }
+
+      setLocalFileMessage(error instanceof Error ? error.message : '选择工作目录失败')
+      return null
+    }
+  }, [])
+
+  const persistProjectToLinkedFile = useCallback(async (options?: { saveAs?: boolean; mode?: 'manual' | 'auto' }) => {
+    const document = buildDocument()
+    const project = buildProjectSnapshot(document)
+    const documents = buildProjectDocuments(document)
+
+    try {
+      if (document) {
+        persistDocumentWithMode(document, options?.mode ?? 'manual')
+      }
+      let directoryHandle = options?.saveAs ? null : workspaceDirectoryHandle
+
+      if (!directoryHandle) {
+        const recentDirectoryHandle = options?.saveAs ? null : await getRecentProjectDirectoryHandle(project.id)
+
+        if (recentDirectoryHandle && await canWriteToDirectoryHandle(recentDirectoryHandle)) {
+          directoryHandle = recentDirectoryHandle
+        }
+      }
+
+      if (!directoryHandle) {
+        directoryHandle = await selectWorkspaceDirectory({ announce: false })
+      }
+
+      if (!directoryHandle) {
+        return
+      }
+
+      const imageAssets = await exportImageAssetBundle(collectProjectImageAssetIds(project))
+      const videoAssets = await exportVideoAssetBundle(collectProjectVideoAssetIds(project))
+      const persistedProject = await saveProjectToDirectory({
+        directoryHandle,
+        projectId: project.id,
+        projectTitle: project.title,
+        lastBoardId: hasActiveBoard ? activeFlowId : undefined,
+        folders: flowFolders,
+        boardSummaries,
+        documents,
+        imageAssets,
+        videoAssets,
+      })
+
+      documents.forEach((persistedDocument) => {
+        markFlowDocumentSaved(persistedDocument.id)
+      })
+
+      await setWorkspaceDirectoryHandle(directoryHandle)
+      await setProjectFileHandle(persistedProject.manifestHandle)
+      await setRecentProjectDirectoryHandle(project.id, directoryHandle)
+      await setRecentProjectFileHandle(project.id, persistedProject.manifestHandle)
+
+      const nextPathLabel = buildLinkedFileLabel(WHITEBOARD_PROJECT_MANIFEST_FILENAME, directoryHandle.name)
+      setWorkspaceDirectoryHandleState(directoryHandle)
+      setWorkspaceDirectoryName(directoryHandle.name)
+      setLocalFileHandleState(persistedProject.manifestHandle)
+      setLocalFileName(nextPathLabel)
+      setLocalFilePathLabel(nextPathLabel)
+      setProjectId(project.id)
+      setProjectTitle(project.title)
+      hasUnsavedChangesRef.current = false
+      setLastSaveMode(options?.mode ?? 'manual')
+      setLastSavedAt(document?.updatedAt ?? project.updatedAt)
+      onLocalFileStateChange?.({
+        projectId: project.id,
+        fileName: nextPathLabel,
+        lastFlowId: hasActiveBoard ? activeFlowId : undefined,
+      })
+      if (projectRuntimeMode !== 'directory') {
+        writeCurrentFlowProjectSnapshot(project)
+      }
+      setLocalFileMessage(`已保存项目到：${nextPathLabel}`)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
         return
       }
 
-      setLocalFileMessage(error instanceof Error ? error.message : '选择工作目录失败')
+      setLocalFileMessage(error instanceof Error ? error.message : '保存项目目录失败')
+    }
+  }, [
+    activeFlowId,
+    boardSummaries,
+    buildDocument,
+    buildProjectDocuments,
+    buildProjectSnapshot,
+    flowFolders,
+    hasActiveBoard,
+    onLocalFileStateChange,
+    persistDocumentWithMode,
+    projectRuntimeMode,
+    selectWorkspaceDirectory,
+    workspaceDirectoryHandle,
+  ])
+
+  const handleSaveProjectIfLinked = useCallback(async () => {
+    if (!localFileHandle && !workspaceDirectoryHandle) {
+      return
+    }
+
+    await persistProjectToLinkedFile({
+      mode: 'manual',
+    })
+  }, [localFileHandle, persistProjectToLinkedFile, workspaceDirectoryHandle])
+
+  async function handleChooseWorkspaceDirectory() {
+    try {
+      const directoryHandle = await selectWorkspaceDirectory({ announce: false })
+
+      if (!directoryHandle) {
+        return
+      }
+
+      const loadedProject = await loadProjectFromDirectory(directoryHandle)
+      await applyLoadedProjectDirectory(loadedProject, directoryHandle, {
+        message: `已打开项目：${directoryHandle.name}`,
+      })
+    } catch (error) {
+      setLocalFileMessage(error instanceof Error ? error.message : '打开项目目录失败')
     }
   }
 
-  async function importFlowFile(file: File, fileHandle?: FileSystemFileHandle | null) {
+  async function handleCreateBlankProject() {
+    if (isReadonly) {
+      return
+    }
+
+    if (
+      hasUnsavedChangesRef.current &&
+      !window.confirm('当前项目有未保存修改，继续创建空白项目会替换当前项目内容，是否继续？')
+    ) {
+      return
+    }
+
+    const directoryHandle = await selectWorkspaceDirectory({ announce: false })
+
+    if (!directoryHandle) {
+      return
+    }
+
+    const nextProjectId = `project-${nanoid(8)}`
+    const nextFlowId = `flow-${nanoid(8)}`
+    const nextTimestamp = new Date().toISOString()
+    const nextProjectTitle = directoryHandle.name || '新建白板项目'
+    const nextBoardTitle = '新建流程白板'
+    const nextDocument: StoredFlowDocument = {
+      id: nextFlowId,
+      title: nextBoardTitle,
+      updatedAt: nextTimestamp,
+      canvasColor: 'mist',
+      nodes: [],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    }
+    try {
+      const loadedProject = await initializeProjectDirectory({
+        directoryHandle,
+        projectId: nextProjectId,
+        projectTitle: nextProjectTitle,
+        initialDocument: nextDocument,
+      })
+
+      hasUnsavedChangesRef.current = false
+      lastPersistedSignatureRef.current = getDocumentSignature(nextDocument)
+      setLastSavedAt(nextTimestamp)
+      setLastSaveMode('manual')
+      await applyLoadedProjectDirectory(loadedProject, directoryHandle, {
+        message: `已新建空白项目：${buildLinkedFileLabel(WHITEBOARD_PROJECT_MANIFEST_FILENAME, directoryHandle.name)}`,
+        preferredFlowId: nextFlowId,
+      })
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return
+      }
+
+      setLocalFileMessage(error instanceof Error ? error.message : '新建空白项目失败')
+    }
+  }
+
+  async function importBoardFile(file: File) {
     try {
       const rawText = await file.text()
       const parsedJson = JSON.parse(rawText) as Partial<StoredFlowDocument> | PortableFlowFile
@@ -4153,11 +6295,10 @@ function FlowEditor({
         parsedJson.assets.length > 0
       ) {
         const embeddedAssets = parsedJson.assets
-
-        await importImageAssetBundle(embeddedAssets)
+        const normalizedAssets = await importImageAssetBundle(embeddedAssets)
         setImageAssetMap((currentMap) => ({
           ...currentMap,
-          ...Object.fromEntries(embeddedAssets.map((asset) => [asset.id, asset])),
+          ...Object.fromEntries(normalizedAssets.map((asset) => [asset.id, asset])),
         }))
       }
 
@@ -4180,6 +6321,68 @@ function FlowEditor({
         }))
       }
 
+      if (projectRuntimeMode === 'directory') {
+        if (!workspaceDirectoryHandle) {
+          setLocalFileMessage('当前目录项目未关联工作目录，无法导入白板')
+          return
+        }
+
+        const existingBoardIds = new Set(boardSummaries.map((summary) => summary.id))
+        const importedDocument = existingBoardIds.has(nextDocument.id)
+          ? {
+              ...nextDocument,
+              id: `flow-${nanoid(8)}`,
+              updatedAt: new Date().toISOString(),
+            }
+          : {
+              ...nextDocument,
+              updatedAt: new Date().toISOString(),
+            }
+        const nextBoardSummaries = sortBoardSummariesForSidebar([
+          ...boardSummaries,
+          buildBoardSummaryFromDocument(importedDocument, {
+            order: boardSummaries.reduce((maxOrder, summary) => Math.max(maxOrder, summary.order), -1) + 1,
+          }),
+        ])
+        const activeDocument = buildDocument()
+        const nextDocuments = [
+          ...buildProjectDocuments(activeDocument),
+          importedDocument,
+        ]
+        const nextDocumentsById = new Map(nextDocuments.map((document) => [document.id, document]))
+        const nextProjectBoards = nextBoardSummaries
+          .map((summary) => {
+            const document = nextDocumentsById.get(summary.id)
+            return document ? { summary, document } : null
+          })
+          .filter((board): board is StoredFlowProjectSnapshot['boards'][number] => !!board)
+        const imageAssets = await exportImageAssetBundle(collectProjectImageAssetIds({
+          boards: nextProjectBoards,
+        }))
+        const videoAssets = await exportVideoAssetBundle(collectProjectVideoAssetIds({
+          boards: nextProjectBoards,
+        }))
+
+        await saveProjectToDirectory({
+          directoryHandle: workspaceDirectoryHandle,
+          projectId,
+          projectTitle,
+          lastBoardId: importedDocument.id,
+          folders: flowFolders,
+          boardSummaries: nextBoardSummaries,
+          documents: nextDocuments,
+          imageAssets,
+          videoAssets,
+        })
+
+        const loadedProject = await loadProjectFromDirectory(workspaceDirectoryHandle)
+        await applyLoadedProjectDirectory(loadedProject, workspaceDirectoryHandle, {
+          message: `已导入单白板：${file.name}`,
+          preferredFlowId: importedDocument.id,
+        })
+        return
+      }
+
       if (!listFlowDocuments().some((summary) => summary.id === importedId)) {
         createFlowDocument(importedId, nextDocument.title)
       }
@@ -4188,30 +6391,184 @@ function FlowEditor({
         ...nextDocument,
         updatedAt: new Date().toISOString(),
       })
-      if (fileHandle) {
-        await setLocalFlowFileHandle(importedId, fileHandle)
-      }
-      setLocalFilePathLabel(file.name)
       onDocumentPersist?.({
         ...nextDocument,
         updatedAt: new Date().toISOString(),
       })
-      setLocalFileMessage(`已打开本地文件：${file.name}`)
+      setLocalFileMessage(`已导入单白板：${file.name}`)
       const nextUrl = new URL(window.location.href)
       nextUrl.searchParams.set('id', importedId)
       nextUrl.searchParams.delete('embed')
       nextUrl.searchParams.delete('readonly')
       window.location.assign(nextUrl.toString())
     } catch (error) {
-      setLocalFileMessage(error instanceof Error ? error.message : '打开本地文件失败')
+      setLocalFileMessage(error instanceof Error ? error.message : '导入单白板失败')
     } finally {
-      if (localFileInputRef.current) {
-        localFileInputRef.current.value = ''
+      if (boardFileInputRef.current) {
+        boardFileInputRef.current.value = ''
       }
     }
   }
 
-  async function handleOpenLocalFile() {
+  async function importProjectFile(file: File, _fileHandle?: FileSystemFileHandle | null, preferredFlowId?: string) {
+    try {
+      const rawText = await file.text()
+      const parsedJson = JSON.parse(rawText) as PortableFlowProject | PortableFlowFile | Partial<StoredFlowDocument>
+
+      if (
+        parsedJson &&
+        typeof parsedJson === 'object' &&
+        'format' in parsedJson &&
+        parsedJson.format === 'role-flow-file-v2'
+      ) {
+        await importBoardFile(file)
+        return
+      }
+
+      const legacyProject = parseLegacyProjectFile(parsedJson)
+
+      if (!legacyProject) {
+        setLocalFileMessage('文件格式无效，无法打开项目')
+        return
+      }
+
+      const directoryHandle = await selectWorkspaceDirectory({ announce: false })
+
+      if (!directoryHandle) {
+        setLocalFileMessage('需要选择项目目录才能转换旧项目')
+        return
+      }
+
+      const loadedProject = await migrateLegacyProjectToDirectory({
+        directoryHandle,
+        legacyProject,
+      })
+      const nextFlowId =
+        preferredFlowId ||
+        legacyProject.snapshot.lastFlowId ||
+        legacyProject.snapshot.boards[0]?.document.id ||
+        activeFlowId
+
+      await applyLoadedProjectDirectory(loadedProject, directoryHandle, {
+        message: `已转换旧项目：${file.name}`,
+        preferredFlowId: nextFlowId,
+      })
+    } catch (error) {
+      setLocalFileMessage(error instanceof Error ? error.message : '打开项目失败')
+    } finally {
+      if (projectFileInputRef.current) {
+        projectFileInputRef.current.value = ''
+      }
+    }
+  }
+
+  async function handleOpenProjectFile() {
+    try {
+      const pickerWindow = window as FilePickerWindow
+
+      if (pickerWindow.showDirectoryPicker) {
+        const directoryHandle = await pickerWindow.showDirectoryPicker({
+          mode: 'readwrite',
+        })
+
+        if (!(await canWriteToDirectoryHandle(directoryHandle))) {
+          setLocalFileMessage('目录未授予写入权限')
+          return
+        }
+
+        const loadedProject = await loadProjectFromDirectory(directoryHandle)
+        await applyLoadedProjectDirectory(loadedProject, directoryHandle, {
+          message: `已打开项目：${directoryHandle.name}`,
+        })
+        return
+      }
+
+      projectFileInputRef.current?.click()
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return
+      }
+
+      setLocalFileMessage(error instanceof Error ? error.message : '打开项目失败')
+    }
+  }
+
+  async function handleOpenRecentProject(projectKey: string, lastFlowId?: string) {
+    try {
+      const recentDirectoryHandle = await getRecentProjectDirectoryHandle(projectKey)
+
+      if (recentDirectoryHandle) {
+        if (!(await canWriteToDirectoryHandle(recentDirectoryHandle))) {
+          setLocalFileMessage('最近项目目录权限已失效，请重新选择项目目录')
+          return
+        }
+
+        const loadedProject = await loadProjectFromDirectory(recentDirectoryHandle)
+        await applyLoadedProjectDirectory(loadedProject, recentDirectoryHandle, {
+          message: `已打开项目：${recentDirectoryHandle.name}`,
+          preferredFlowId: lastFlowId,
+        })
+        return
+      }
+
+      const handle = await getRecentProjectFileHandle(projectKey)
+
+      if (!handle) {
+        setLocalFileMessage('最近项目句柄已失效，请重新选择项目目录')
+        return
+      }
+
+      const file = await handle.getFile()
+      await importProjectFile(file, handle, lastFlowId)
+    } catch (error) {
+      setLocalFileMessage(error instanceof Error ? error.message : '打开最近项目失败')
+    }
+  }
+
+  async function handleExportBoardFile() {
+    const document = buildDocument()
+
+    if (!document) {
+      setLocalFileMessage('当前没有可导出的白板。')
+      return
+    }
+
+    const payload = JSON.stringify(await buildPortableFlowFile(document), null, 2)
+    const pickerWindow = window as FilePickerWindow
+
+    try {
+      if (pickerWindow.showSaveFilePicker) {
+        const fileHandle = await pickerWindow.showSaveFilePicker({
+          suggestedName: getSuggestedFlowFileName(document),
+          types: [
+            {
+              description: 'Flow Board JSON',
+              accept: {
+                'application/json': ['.json', '.roleflow.json'],
+              },
+            },
+          ],
+        })
+        await writeDocumentToHandle(fileHandle, payload)
+        setLocalFileMessage(`已导出当前白板：${document.title}`)
+        return
+      }
+
+      const blob = new Blob([payload], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      downloadFile(url, getSuggestedFlowFileName(document))
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      setLocalFileMessage(`已导出当前白板：${document.title}`)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return
+      }
+
+      setLocalFileMessage(error instanceof Error ? error.message : '导出单白板失败')
+    }
+  }
+
+  async function handleImportBoardFile() {
     try {
       const pickerWindow = window as FilePickerWindow
 
@@ -4233,22 +6590,26 @@ function FlowEditor({
         }
 
         const file = await fileHandle.getFile()
-        await importFlowFile(file, fileHandle)
+        await importBoardFile(file)
         return
       }
 
-      localFileInputRef.current?.click()
+      boardFileInputRef.current?.click()
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
         return
       }
 
-      setLocalFileMessage(error instanceof Error ? error.message : '打开本地文件失败')
+      setLocalFileMessage(error instanceof Error ? error.message : '导入单白板失败')
     }
   }
 
   const onInvokeOpenLocalFile = useEffectEvent(() => {
-    void handleOpenLocalFile()
+    void handleOpenProjectFile()
+  })
+
+  const onInvokeCreateBlankProject = useEffectEvent(() => {
+    void handleCreateBlankProject()
   })
 
   const onInvokeImportVideo = useEffectEvent(() => {
@@ -4260,29 +6621,46 @@ function FlowEditor({
   })
 
   const onInvokeSaveAsLocalFile = useEffectEvent(() => {
-    void persistFlowToLinkedFile({
+    void persistProjectToLinkedFile({
       saveAs: true,
       mode: 'manual',
     })
+  })
+
+  const onInvokeExportBoard = useEffectEvent(() => {
+    void handleExportBoardFile()
+  })
+
+  const onInvokeImportBoard = useEffectEvent(() => {
+    void handleImportBoardFile()
   })
 
   const onInvokeChooseWorkspaceDirectory = useEffectEvent(() => {
     void handleChooseWorkspaceDirectory()
   })
 
+  const onInvokeOpenRecentProject = useEffectEvent((targetProjectId: string, lastFlowId?: string) => {
+    void handleOpenRecentProject(targetProjectId, lastFlowId)
+  })
+
   useEffect(() => {
     onFileActionHandleChange?.({
+      createBlankProject: onInvokeCreateBlankProject,
       open: onInvokeOpenLocalFile,
+      exportBoard: onInvokeExportBoard,
+      importBoard: onInvokeImportBoard,
       importVideo: onInvokeImportVideo,
       save: onInvokeSaveLocalFile,
+      saveIfLinked: handleSaveProjectIfLinked,
       saveAs: onInvokeSaveAsLocalFile,
       chooseDirectory: onInvokeChooseWorkspaceDirectory,
+      openRecentProject: onInvokeOpenRecentProject,
     })
 
     return () => {
       onFileActionHandleChange?.(null)
     }
-  }, [onFileActionHandleChange])
+  }, [handleSaveProjectIfLinked, onFileActionHandleChange])
 
   async function handleExportPng() {
     await exportPngFile()
@@ -4311,7 +6689,23 @@ function FlowEditor({
   }
 
   function handleFitView() {
-    void reactFlow.fitView({ padding: 0.2, duration: 280 })
+    const visiblePreparedNodes = preparedNodes.filter((node) => !node.hidden)
+
+    if (visiblePreparedNodes.length === 0 || canvasViewportSize.width <= 0 || canvasViewportSize.height <= 0) {
+      void reactFlow.fitView({ padding: 0.2, duration: 280 })
+      return
+    }
+
+    const nextViewport = getViewportForBounds(
+      getNodesBounds(visiblePreparedNodes),
+      canvasViewportSize.width,
+      canvasViewportSize.height,
+      0.12,
+      10,
+      0.2,
+    )
+
+    void reactFlow.setViewport(nextViewport, { duration: 280 })
   }
 
   function handleCanvasColorChange(nextColor: CanvasColorId) {
@@ -4331,15 +6725,104 @@ function FlowEditor({
       hasUnsavedChangesRef.current = true
       pushHistory()
     }
-    if (isImageNode(node)) {
-      setActiveImageInteractionNodeId(node.id)
-    }
-  }, [isReadonly, pushHistory])
 
-  const handleNodeDragStop = useCallback(() => {
+    interactionStateRef.current = { drag: { nodeIds: [node.id], nodePositions: {} } }
+    beginDragRenderVerification([node.id])
+    setMediaDraggingActive(true)
+    setInteractionState(interactionStateRef.current)
+
+    if (isImageNode(node)) {
+      setHoverInteractionState((currentState) =>
+        currentState.activeMediaNodeId === node.id
+          ? currentState
+          : {
+              ...currentState,
+              activeMediaNodeId: node.id,
+            },
+      )
+    }
+  }, [isReadonly, pushHistory, setMediaDraggingActive])
+
+  const handleNodeDragStop = useCallback((_: ReactMouseEvent | MouseEvent, node: Node<FlowNodeData>) => {
     hasDraggedRef.current = false
-    setActiveImageInteractionNodeId(null)
-  }, [])
+    setMediaDraggingActive(false)
+    setHoverInteractionState((currentState) =>
+      currentState.activeMediaNodeId === null
+        ? currentState
+        : {
+            ...currentState,
+            activeMediaNodeId: null,
+          },
+    )
+
+    const dragInteraction = interactionStateRef.current.drag
+    interactionStateRef.current = { drag: null }
+    clearDragRenderVerification()
+    setInteractionState({ drag: null })
+
+    if (isReadonly || !isEditableNode(node)) {
+      return
+    }
+
+    setNodes((currentNodes) =>
+      {
+        const nodesWithCommittedDrag = applyDragOverlay(currentNodes, dragInteraction)
+        const storedNodes = toStoredNodes(nodesWithCommittedDrag)
+        const currentNode = storedNodes.find((candidate) => candidate.id === node.id)
+
+        if (!currentNode || !isEditableNode(currentNode)) {
+          return attachNodeHandlers(storedNodes, editorHandlers)
+        }
+
+        const previousParentId = currentNode.parentNode
+        const dropTargetGroup = getDropTargetGroupForNode({
+          draggedNode: currentNode,
+          allNodes: storedNodes,
+        })
+        const affectedGroupIds = new Set<string>()
+        let nextNodes = storedNodes
+
+        if (previousParentId) {
+          affectedGroupIds.add(previousParentId)
+        }
+
+        if (dropTargetGroup && currentNode.parentNode !== dropTargetGroup.id) {
+          const nodeMap = new Map(storedNodes.map((candidate) => [candidate.id, candidate]))
+          const absolutePosition = getAbsoluteNodePosition(currentNode, nodeMap)
+          const nextPosition = getChildNodePlacement({
+            parentNode: dropTargetGroup,
+            absolutePosition,
+            nodeSize: getNodeSize(currentNode),
+            nodeMap,
+          })
+
+          edgeToolbarClickAnchorRef.current = null
+          hasUnsavedChangesRef.current = true
+          affectedGroupIds.add(dropTargetGroup.id)
+          nextNodes = storedNodes.map((candidate) =>
+            candidate.id === currentNode.id
+              ? {
+                  ...candidate,
+                  parentNode: dropTargetGroup.id,
+                  extent: 'parent' as const,
+                  expandParent: true,
+                  zIndex: groupedChildZIndex,
+                  position: nextPosition,
+                }
+              : candidate,
+          )
+        }
+
+        if (affectedGroupIds.size > 0) {
+          edgeToolbarClickAnchorRef.current = null
+          hasUnsavedChangesRef.current = true
+          nextNodes = fitGroupsAroundChildren(nextNodes, affectedGroupIds)
+        }
+
+        return attachNodeHandlers(nextNodes, editorHandlers)
+      },
+    )
+  }, [attachNodeHandlers, editorHandlers, isReadonly, setMediaDraggingActive, toStoredNodes])
 
   const onShortcutSave = useEffectEvent(() => {
     void handleSave()
@@ -4377,8 +6860,7 @@ function FlowEditor({
     function onKeyDown(event: KeyboardEvent) {
       const key = event.key.toLowerCase()
       const hasModifier = event.metaKey || event.ctrlKey
-      const selectedImageNode =
-        selectedNodeIds.length === 1 ? nodes.find((node) => node.id === selectedNodeIds[0] && isImageNode(node)) : null
+      const selectedImageNode = selectedSingleNode && isImageNode(selectedSingleNode) ? selectedSingleNode : null
 
       if (hasModifier && key === 's') {
         event.preventDefault()
@@ -4398,7 +6880,7 @@ function FlowEditor({
         return
       }
 
-      if (event.altKey && key === 'g' && !isTypingTarget(event.target)) {
+      if (event.shiftKey && key === 'g' && !isTypingTarget(event.target) && !hasModifier) {
         event.preventDefault()
         onShortcutUngroup()
         return
@@ -4446,7 +6928,7 @@ function FlowEditor({
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isReadonly, nodes, selectedNodeIds])
+  }, [isReadonly, selectedSingleNode])
 
   useEffect(() => {
     if (isReadonly) {
@@ -4482,11 +6964,14 @@ function FlowEditor({
   }, [insertImageNodes, isReadonly])
 
   useEffect(() => {
-    if (isReadonly || !hasInitializedRef.current) {
+    if (isReadonly || !hasInitializedRef.current || !hasActiveBoard) {
       return
     }
 
     const nextDocument = buildDocument()
+    if (!nextDocument) {
+      return
+    }
     const nextSignature = getDocumentSignature(nextDocument)
 
     if (nextSignature === lastPersistedSignatureRef.current) {
@@ -4502,11 +6987,15 @@ function FlowEditor({
 
     autosaveTimerRef.current = window.setTimeout(() => {
       const autosavedDocument = buildDocument()
+      if (!autosavedDocument) {
+        autosaveTimerRef.current = null
+        return
+      }
       const autosavedSignature = getDocumentSignature(autosavedDocument)
 
       if (autosavedSignature !== lastPersistedSignatureRef.current) {
         if (localFileHandle || workspaceDirectoryHandle) {
-          void persistFlowToLinkedFile({ mode: 'auto' })
+          void persistProjectToLinkedFile({ mode: 'auto' })
         } else {
           persistDocumentWithMode(autosavedDocument, 'auto')
         }
@@ -4521,7 +7010,7 @@ function FlowEditor({
         autosaveTimerRef.current = null
       }
     }
-  }, [boardTitle, buildDocument, canvasColor, edges, isReadonly, localFileHandle, nodes, persistDocumentWithMode, persistFlowToLinkedFile, viewportSnapshot, workspaceDirectoryHandle])
+  }, [boardTitle, buildDocument, canvasColor, edges, hasActiveBoard, isReadonly, localFileHandle, nodes, persistDocumentWithMode, persistProjectToLinkedFile, viewportSnapshot, workspaceDirectoryHandle])
 
   useEffect(() => {
     if (!canvasPaletteOpen && !tonePaletteOpen) {
@@ -4567,7 +7056,7 @@ function FlowEditor({
 
   useEffect(() => {
     return () => {
-      if (isReadonly || !hasInitializedRef.current) {
+      if (isReadonly || !hasInitializedRef.current || !hasActiveBoard) {
         return
       }
 
@@ -4577,14 +7066,17 @@ function FlowEditor({
       }
 
       const nextDocument = buildDocument()
+      if (!nextDocument) {
+        return
+      }
       const nextSignature = getDocumentSignature(nextDocument)
 
       if (nextSignature !== lastPersistedSignatureRef.current) {
-        writeFlowDocument(nextDocument)
+        setFlowDocument(nextDocument.id, nextDocument)
         onDocumentPersist?.(nextDocument)
       }
     }
-  }, [buildDocument, isReadonly, onDocumentPersist])
+  }, [buildDocument, hasActiveBoard, isReadonly, onDocumentPersist])
 
   useEffect(() => {
     if (isReadonly || selectedEdgeIds.length !== 1) {
@@ -4622,16 +7114,16 @@ function FlowEditor({
     })
   }, [edges, isReadonly, nodes, reactFlow, selectedEdgeIds, viewportSnapshot])
 
-  const activeTone =
-    ((nodes.find((node) => selectedNodeIds.includes(node.id) && isTextNode(node))?.data as EditableTextNodeData | undefined)?.tone) ?? 'mist'
+  const activeTone = (selectedSingleNode && isTextNode(selectedSingleNode)
+    ? ((selectedSingleNode.data as EditableTextNodeData | undefined)?.tone ?? 'mist')
+    : 'mist')
   const activeCanvasColor =
     canvasColorOptions.find((option) => option.id === canvasColor) ?? canvasColorOptions[0]
   const activeToneOption =
-    toneOptions.find((option) => option.tone === activeTone) ?? toneOptions[0]
-  const selectedImageNode =
-    selectedNodeIds.length === 1 ? nodes.find((node) => node.id === selectedNodeIds[0] && isImageNode(node)) ?? null : null
+  toneOptions.find((option) => option.tone === activeTone) ?? toneOptions[0]
+  const selectedImageNode = selectedSingleNode && isImageNode(selectedSingleNode) ? selectedSingleNode : null
 
-  function clearTransientUi() {
+  const clearTransientUi = useCallback(() => {
     edgeToolbarClickAnchorRef.current = null
     setEdgeToolbar(null)
     setActiveImageTool(null)
@@ -4642,7 +7134,81 @@ function FlowEditor({
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur()
     }
-  }
+  }, [])
+
+  const handleViewportMoveStart = useCallback((_: MouseEvent | TouchEvent, viewport: Viewport) => {
+    const wasViewportMoving =
+      mediaPerformanceFlagsRef.current.viewportMoving ||
+      mediaViewportMoveEndTimerRef.current !== null
+    const isZoomInteraction = Math.abs(viewport.zoom - viewportSnapshot.zoom) > viewportZoomInteractionEpsilon
+
+    clearMediaViewportMoveEndTimer()
+    if (isZoomInteraction) {
+      setViewportZoomInteraction(true)
+    }
+    setMediaViewportMovingActive(true, viewport.zoom)
+    applyCoarseRuntimeVisibleNodeIds(viewport, 'viewport-move-start')
+    recordCanvasPerformanceDiagnostic(
+      {
+        kind: 'viewport-move-start',
+        component: 'FlowBoardPage',
+        viewport,
+      },
+      {
+        counter: 'viewportMoveStarts',
+      },
+    )
+
+    if (wasViewportMoving) {
+      updatePanRenderVerification(viewport)
+      return
+    }
+
+    beginPanRenderVerification(viewport)
+  }, [applyCoarseRuntimeVisibleNodeIds, clearMediaViewportMoveEndTimer, setMediaViewportMovingActive, setViewportZoomInteraction, viewportSnapshot.zoom])
+
+  const handleViewportMove = useCallback((_: MouseEvent | TouchEvent, viewport: Viewport) => {
+    if (
+      !viewportZoomInteractionRef.current &&
+      Math.abs(viewport.zoom - viewportSnapshot.zoom) > viewportZoomInteractionEpsilon
+    ) {
+      setViewportZoomInteraction(true)
+    }
+    updatePanRenderVerification(viewport)
+  }, [setViewportZoomInteraction, viewportSnapshot.zoom])
+
+  const handleViewportMoveEnd = useCallback((_: MouseEvent | TouchEvent | null, viewport: Viewport) => {
+    clearMediaViewportMoveEndTimer()
+    mediaViewportMoveEndTimerRef.current = window.setTimeout(() => {
+      mediaViewportMoveEndTimerRef.current = null
+      setMediaViewportMovingActive(false, viewport.zoom)
+      applyExactRuntimeVisibleNodeIds(viewport, 'viewport-move-end')
+      recordCanvasPerformanceDiagnostic(
+        {
+          kind: 'viewport-move-end',
+          component: 'FlowBoardPage',
+          viewport,
+        },
+        {
+          counter: 'viewportMoveEnds',
+        },
+      )
+      updatePanRenderVerification(viewport)
+      clearPanRenderVerification(viewport)
+      setViewportSnapshot((currentViewport) =>
+        currentViewport.x === viewport.x &&
+        currentViewport.y === viewport.y &&
+        currentViewport.zoom === viewport.zoom
+          ? currentViewport
+          : viewport,
+      )
+    }, 90)
+  }, [applyExactRuntimeVisibleNodeIds, clearMediaViewportMoveEndTimer, setMediaViewportMovingActive])
+
+  const handleNodeClick = useCallback(() => {
+    edgeToolbarClickAnchorRef.current = null
+    setEdgeToolbar(null)
+  }, [])
 
   return (
     <div className={`flow-shell${isEmbedMode ? ' flow-shell--embed' : ''}`}>
@@ -4650,20 +7216,24 @@ function FlowEditor({
         <header className="flow-toolbar">
           <div className="flow-toolbar__title-group">
             <p className="flow-toolbar__eyebrow">角色设计白板</p>
-            <input
-              className="flow-title-input"
-              onBlur={handleTitleBlur}
-              onChange={(event) => handleTitleChange(event.target.value)}
-              onFocus={handleTitleFocus}
-              placeholder="输入白板标题"
-              readOnly={isReadonly}
-              value={boardTitle}
-            />
+            {hasActiveBoard ? (
+              <input
+                className="flow-title-input"
+                onBlur={handleTitleBlur}
+                onChange={(event) => handleTitleChange(event.target.value)}
+                onFocus={handleTitleFocus}
+                placeholder="输入白板标题"
+                readOnly={isReadonly}
+                value={boardTitle}
+              />
+            ) : (
+              <div className="flow-title-empty">{toolbarTitle}</div>
+            )}
             <div className="flow-toolbar__meta-row">
-              <span className="flow-chip">ID · {flowId}</span>
-              {localFilePathLabel ? <span className="flow-chip">路径 · {localFilePathLabel}</span> : null}
-              <span className="flow-chip">节点 {nodes.length}</span>
-              <span className="flow-chip">连线 {edges.length}</span>
+              <span className="flow-chip">{hasActiveBoard ? `ID · ${activeFlowId}` : `项目 · ${projectId}`}</span>
+              {localFilePathLabel ? <span className="flow-chip">项目路径 · {localFilePathLabel}</span> : null}
+              <span className="flow-chip">{hasActiveBoard ? `节点 ${nodes.length}` : `画板 ${boardSummaries.length}`}</span>
+              <span className="flow-chip">{hasActiveBoard ? `连线 ${edges.length}` : `文件夹 ${flowFolders.length}`}</span>
               <span className="flow-chip">
                 {lastSavedAt
                   ? `${lastSaveMode === 'auto' ? '已自动保存' : '已保存'} ${new Date(lastSavedAt).toLocaleTimeString()}`
@@ -4679,62 +7249,79 @@ function FlowEditor({
         </div>
       )}
 
-      <div className="flow-stage">
+      <div className={`flow-stage${shouldSimplifyInteractionVisuals ? ' flow-stage--interaction-simplified' : ''}`}>
         <div
-          className="flow-canvas"
+          className={`flow-canvas${hasActiveBoard ? '' : ' flow-canvas--empty'}${shouldSimplifyInteractionVisuals ? ' flow-canvas--interaction-simplified' : ''}`}
           onDragOver={handleCanvasDragOver}
           onDrop={handleCanvasDrop}
           ref={canvasRef}
           style={{ background: activeCanvasColor.background }}
         >
-          <ReactFlow
-            defaultEdgeOptions={defaultEdgeOptions}
-            defaultViewport={initialDocument.viewport}
-            deleteKeyCode={null}
-            edges={renderedEdges}
-            edgesUpdatable={!isReadonly}
-            elementsSelectable={!isReadonly}
-            maxZoom={10}
-            minZoom={0.35}
-            nodeTypes={nodeTypes}
-            nodes={renderedNodes}
-            nodesConnectable={!isReadonly}
-            nodesDraggable={!isReadonly}
-            panOnDrag={[1]}
-            onConnect={handleConnect}
-            onConnectEnd={handleConnectEnd}
-            onConnectStart={handleConnectStart}
-            onEdgeClick={handleEdgeClick}
-            onEdgesChange={handleEdgesChange}
-            onMoveEnd={(_, viewport) => {
-              setViewportSnapshot(viewport)
-            }}
-            onPaneClick={clearTransientUi}
-            onNodeClick={() => {
-              edgeToolbarClickAnchorRef.current = null
-              setEdgeToolbar(null)
-            }}
-            onReconnect={handleReconnect}
-            onNodeDragStart={handleNodeDragStart}
-            onNodeDragStop={handleNodeDragStop}
-            onNodesChange={handleNodesChange}
-            onSelectionChange={handleSelectionChange}
-            proOptions={proOptions}
-            selectionKeyCode={null}
-            selectionMode={SelectionMode.Partial}
-            selectionOnDrag
-          >
-            {gridVisible ? (
-              <Background color={activeCanvasColor.dotColor} gap={24} size={1} variant={BackgroundVariant.Dots} />
-            ) : null}
-            {!isEmbedMode ? (
-              <>
-                <Controls className="flow-controls" position="bottom-left" showInteractive={false} />
-              </>
-            ) : null}
-          </ReactFlow>
+          {hasActiveBoard ? (
+            <MediaRuntimeStoreProvider store={mediaRuntimeStoreRef.current}>
+              <NodeVisualInteractionStoreProvider store={nodeVisualInteractionStoreRef.current}>
+                <ReactFlow
+                  defaultEdgeOptions={defaultEdgeOptionsRef.current}
+                  defaultViewport={initialDocument.viewport}
+                  deleteKeyCode={null}
+                  edgeTypes={edgeTypesRef.current}
+                  edges={renderedEdges}
+                  edgesUpdatable={!isReadonly}
+                  elementsSelectable={!isReadonly}
+                  maxZoom={10}
+                  minZoom={0.12}
+                  nodeTypes={nodeTypesRef.current}
+                  nodes={renderedNodes}
+                  nodesConnectable={!isReadonly}
+                  nodesDraggable={!isReadonly}
+                  panOnDrag={[1]}
+                  onConnect={handleConnect}
+                  onConnectEnd={handleConnectEnd}
+                  onConnectStart={handleConnectStart}
+                  onEdgeClick={handleEdgeClick}
+                  onEdgesChange={handleEdgesChange}
+                  onMove={handleViewportMove}
+                  onMoveStart={handleViewportMoveStart}
+                  onMoveEnd={handleViewportMoveEnd}
+                  onPaneClick={clearTransientUi}
+                  onNodeClick={handleNodeClick}
+                  onReconnect={handleReconnect}
+                  onNodeDragStart={handleNodeDragStart}
+                  onNodeDragStop={handleNodeDragStop}
+                  onNodesChange={handleNodesChange}
+                  onSelectionChange={handleSelectionChange}
+                  proOptions={proOptionsRef.current}
+                  selectionKeyCode={null}
+                  selectionMode={SelectionMode.Partial}
+                  selectionOnDrag
+                >
+                  {gridVisible ? (
+                    <Background color={activeCanvasColor.dotColor} gap={24} size={1} variant={BackgroundVariant.Dots} />
+                  ) : null}
+                  {!isEmbedMode ? (
+                    <Controls className="flow-controls" position="bottom-left" showFitView={false} showInteractive={false} />
+                  ) : null}
+                </ReactFlow>
+              </NodeVisualInteractionStoreProvider>
+            </MediaRuntimeStoreProvider>
+          ) : (
+            <div className="flow-empty-state">
+              <div className="flow-empty-state__panel">
+                <h3 className="flow-empty-state__title">当前项目还没有白板</h3>
+                <p className="flow-empty-state__description">新建一张白板，或者导入现有白板开始编辑。</p>
+                <div className="flow-empty-state__actions">
+                  <button className="primary-button" onClick={() => onCreateBoardRequest?.()} type="button">
+                    新建白板
+                  </button>
+                  <button className="secondary-button" onClick={() => void handleImportBoardFile()} type="button">
+                    导入白板
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
-          {edgeToolbar ? (
+          {hasActiveBoard && edgeToolbar ? (
             <div
               className="edge-toolbar"
               style={{
@@ -4786,9 +7373,9 @@ function FlowEditor({
             </div>
           ) : null}
 
-          {imageViewer ? <ImageViewerOverlay key={`${imageViewer.nodeId}:${imageViewer.src}`} onClose={() => setImageViewer(null)} viewer={imageViewer} /> : null}
-          {videoViewer ? <VideoViewerOverlay key={`${videoViewer.nodeId}:${videoViewer.src}`} onClose={() => setVideoViewer(null)} viewer={videoViewer} /> : null}
-          {boardViewer ? <BoardViewerOverlay key={`${boardViewer.boardId}:${boardViewer.src}`} onClose={() => setBoardViewer(null)} onOpenBoard={handleOpenBoardReference} viewer={boardViewer} /> : null}
+          {hasActiveBoard && imageViewer ? <ImageViewerOverlay key={`${imageViewer.nodeId}:${imageViewer.src}`} onClose={() => setImageViewer(null)} viewer={imageViewer} /> : null}
+          {hasActiveBoard && videoViewer ? <VideoViewerOverlay key={`${videoViewer.nodeId}:${videoViewer.src}`} onClose={() => setVideoViewer(null)} viewer={videoViewer} /> : null}
+          {hasActiveBoard && boardViewer ? <BoardViewerOverlay key={`${boardViewer.boardId}:${boardViewer.src}`} onClose={() => setBoardViewer(null)} onOpenBoard={handleOpenBoardReference} viewer={boardViewer} /> : null}
         </div>
 
         {!isEmbedMode ? (
@@ -4972,6 +7559,200 @@ function FlowEditor({
             </section>
 
             <section className="flow-dock__section">
+              <p className="flow-dock__label">MiniMax</p>
+              <div className="flow-dock__field">
+                <label className="flow-dock__field-label" htmlFor="minimax-prompt-input">
+                  图像 / 视频提示词
+                </label>
+                <textarea
+                  className="flow-dock__textarea"
+                  id="minimax-prompt-input"
+                  onChange={(event) => setMiniMaxPromptDraft(event.target.value)}
+                  placeholder={selectedTextPrompt ? '可直接使用当前选中文本，或在这里输入更具体的提示词' : '输入提示词，生成图片或视频节点'}
+                  rows={5}
+                  value={minimaxPromptDraft}
+                />
+              </div>
+              <div className="flow-dock__stack">
+                <button
+                  className="secondary-button"
+                  disabled={!selectedTextPrompt}
+                  onClick={() => void handleMiniMaxFillFromSelection()}
+                  type="button"
+                >
+                  读取选中文本
+                </button>
+                <button
+                  className="secondary-button"
+                  disabled={minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxRewritePrompt()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'text' ? '优化中…' : '优化提示词'}
+                </button>
+              </div>
+              <div className="flow-dock__stack">
+                <button
+                  className="secondary-button"
+                  disabled={!minimaxStatus?.connected || minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxGenerateImage()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'image' ? '生成图片中…' : '生成图片节点'}
+                </button>
+                <button
+                  className="secondary-button"
+                  disabled={!minimaxStatus?.connected || minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxGenerateVideo()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'video' ? '生成视频中…' : '生成视频节点'}
+                </button>
+              </div>
+              <div className="flow-dock__field">
+                <label className="flow-dock__field-label" htmlFor="minimax-voice-design-input">
+                  声音设计描述
+                </label>
+                <textarea
+                  className="flow-dock__textarea"
+                  id="minimax-voice-design-input"
+                  onChange={(event) => setMiniMaxVoiceDesignPrompt(event.target.value)}
+                  placeholder="例如：成熟沉稳的中文女声，广告旁白质感，带一点电影预告片力度"
+                  rows={4}
+                  value={minimaxVoiceDesignPrompt}
+                />
+              </div>
+              <div className="flow-dock__field">
+                <label className="flow-dock__field-label" htmlFor="minimax-voice-preview-input">
+                  试听文本
+                </label>
+                <textarea
+                  className="flow-dock__textarea"
+                  id="minimax-voice-preview-input"
+                  onChange={(event) => setMiniMaxVoicePreviewText(event.target.value)}
+                  placeholder="用于声音设计和声音克隆的试听文本"
+                  rows={3}
+                  value={minimaxVoicePreviewText}
+                />
+              </div>
+              <div className="flow-dock__stack">
+                <button
+                  className="secondary-button"
+                  disabled={!minimaxStatus?.connected || minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxDesignVoiceNode()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'design-voice' ? '设计中…' : '声音设计节点'}
+                </button>
+                <button
+                  className="secondary-button"
+                  disabled={minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxFillFromSelection()}
+                  type="button"
+                >
+                  从文本取灵感
+                </button>
+              </div>
+              <div className="flow-dock__field">
+                <label className="flow-dock__field-label" htmlFor="minimax-voice-clone-id-input">
+                  克隆 voice_id
+                </label>
+                <input
+                  className="flow-dock__input"
+                  id="minimax-voice-clone-id-input"
+                  onChange={(event) => setMiniMaxVoiceCloneIdDraft(event.target.value)}
+                  placeholder="可留空，自动生成"
+                  type="text"
+                  value={minimaxVoiceCloneIdDraft}
+                />
+              </div>
+              <div className="flow-dock__field">
+                <label className="flow-dock__field-label" htmlFor="minimax-voice-clone-file-input">
+                  参考音频
+                </label>
+                <input
+                  accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+                  className="flow-dock__input"
+                  id="minimax-voice-clone-file-input"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0] ?? null
+                    void handleMiniMaxVoiceCloneFileChange(file)
+                  }}
+                  type="file"
+                />
+                {minimaxVoiceCloneSource ? <p className="flow-dock__hint">已选择：{minimaxVoiceCloneSource.fileName}</p> : null}
+              </div>
+              <div className="flow-dock__stack">
+                <button
+                  className="secondary-button"
+                  disabled={!minimaxStatus?.connected || !minimaxVoiceCloneSource || minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxCloneVoiceNode()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'clone-voice' ? '克隆中…' : '声音克隆节点'}
+                </button>
+                <button
+                  className="secondary-button"
+                  disabled={minimaxBusyAction !== null}
+                  onClick={() => {
+                    if (selectedAudioNode?.data.voiceId) {
+                      setMiniMaxVoiceCloneIdDraft(selectedAudioNode.data.voiceId)
+                      setMiniMaxMessage('已读取当前选中音频节点的 voice_id。')
+                    } else {
+                      setMiniMaxMessage('当前没有选中带 voice_id 的音频节点。')
+                    }
+                  }}
+                  type="button"
+                >
+                  读取选中 voice_id
+                </button>
+              </div>
+              <div className="flow-dock__field">
+                <label className="flow-dock__field-label" htmlFor="minimax-speech-text-input">
+                  合成文本
+                </label>
+                <textarea
+                  className="flow-dock__textarea"
+                  id="minimax-speech-text-input"
+                  onChange={(event) => setMiniMaxSpeechTextDraft(event.target.value)}
+                  placeholder="用当前 voice_id 合成一条语音节点"
+                  rows={3}
+                  value={minimaxSpeechTextDraft}
+                />
+              </div>
+              <div className="flow-dock__stack">
+                <button
+                  className="secondary-button"
+                  disabled={!minimaxStatus?.connected || minimaxBusyAction !== null}
+                  onClick={() => void handleMiniMaxSynthesizeSpeechNode()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'speech' ? '合成中…' : '生成语音节点'}
+                </button>
+                <button
+                  className="secondary-button"
+                  disabled={minimaxBusyAction !== null}
+                  onClick={() => void refreshMiniMaxStatus()}
+                  type="button"
+                >
+                  {minimaxBusyAction === 'status' ? '刷新中…' : '刷新状态'}
+                </button>
+              </div>
+              <div className="flow-dock__stack">
+                <button
+                  className="secondary-button"
+                  onClick={() => void copyToClipboard(getMiniMaxBridgeBaseUrl())}
+                  type="button"
+                >
+                  复制 Bridge 地址
+                </button>
+              </div>
+              <p className="flow-dock__hint">{minimaxStatusHint}</p>
+              {selectedAudioNode?.data.voiceId ? <p className="flow-dock__hint">当前选中 voice_id：{selectedAudioNode.data.voiceId}</p> : null}
+              {minimaxMessage ? <p className="flow-dock__hint">{minimaxMessage}</p> : null}
+            </section>
+
+            <section className="flow-dock__section">
               <p className="flow-dock__label">同步</p>
               <p className="flow-dock__label">Anytype</p>
               <div className="flow-dock__stack">
@@ -5040,9 +7821,7 @@ function FlowEditor({
                 </button>
               </div>
               <p className="flow-dock__hint">
-                {anytypeStatus?.connected
-                  ? `已连接 Anytype API${anytypeBinding.objectId ? ` · 对象 ${anytypeBinding.objectId}` : ''}`
-                  : '未连接 Anytype。请先启动 Anytype Desktop 和本地 bridge。'}
+                {anytypeStatusHint}
               </p>
               {anytypeBinding.lastSyncedAt ? (
                 <p className="flow-dock__hint">
@@ -5069,16 +7848,29 @@ function FlowEditor({
                 </button>
               </div>
               <input
+                accept=".json,.roleflow-project.json,application/json"
+                className="flow-hidden-file-input"
+                onChange={(event) => {
+                  const file = event.target.files?.[0]
+
+                  if (file) {
+                    void importProjectFile(file)
+                  }
+                }}
+                ref={projectFileInputRef}
+                type="file"
+              />
+              <input
                 accept=".json,.roleflow.json,application/json"
                 className="flow-hidden-file-input"
                 onChange={(event) => {
                   const file = event.target.files?.[0]
 
                   if (file) {
-                    void importFlowFile(file)
+                    void importBoardFile(file)
                   }
                 }}
-                ref={localFileInputRef}
+                ref={boardFileInputRef}
                 type="file"
               />
               <input
@@ -5103,7 +7895,7 @@ function FlowEditor({
                 {isSaving ? '保存中…' : '保存'}
               </button>
               {localFileMessage ? <p className="flow-dock__hint">{localFileMessage}</p> : null}
-              {localFileName ? <p className="flow-dock__hint">{`已关联文件：${localFileName}`}</p> : null}
+              {localFileName ? <p className="flow-dock__hint">{`已关联项目文件：${localFileName}`}</p> : null}
               {workspaceDirectoryName ? <p className="flow-dock__hint">{`工作目录：${workspaceDirectoryName}`}</p> : null}
               <p className="flow-dock__hint">快捷键：Ctrl/Cmd+S 保存，Ctrl/Cmd+Z 撤销，Delete 删除，Ctrl/Cmd+D 复制。</p>
               <p className="flow-dock__hint">支持直接粘贴图片到白板，图片会作为可连线、可分组、可查看细节的节点插入。</p>
@@ -5121,17 +7913,31 @@ function FlowEditor({
 export function FlowBoardPage() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const flowId = searchParams.get('id') || defaultQueryId
+  const queryFlowId = searchParams.get('id')
   const isEmbedMode = searchParams.get('embed') === '1'
   const isReadonly = searchParams.get('readonly') === '1'
-  const [boardSummaries, setBoardSummaries] = useState<StoredFlowSummary[]>(() => listFlowDocuments())
-  const [flowFolders, setFlowFolders] = useState<StoredFlowFolder[]>(() => listFlowFolders())
+  const [projectRuntimeMode, setProjectRuntimeMode] = useState<ProjectRuntimeMode>('legacy')
+  const [directoryRuntimeState, setDirectoryRuntimeState] = useState<DirectoryRuntimeState | null>(null)
+  const [boardSummaries, setBoardSummaries] = useState<StoredFlowSummary[]>(() => {
+    const snapshot = readCurrentFlowProjectSnapshot()
+
+    if (snapshot && snapshot.boards.length > 0) {
+      return sortBoardSummariesForSidebar(filterReservedBoardSummaries(snapshot.boards.map((board) => board.summary)))
+    }
+
+    return filterReservedBoardSummaries(listFlowDocuments())
+  })
+  const [flowFolders, setFlowFolders] = useState<StoredFlowFolder[]>(() => {
+    const snapshot = readCurrentFlowProjectSnapshot()
+    return snapshot?.folders ?? listFlowFolders()
+  })
   const [recentLocalFiles, setRecentLocalFiles] = useState<RecentLocalFileEntry[]>(() => readRecentLocalFiles())
   const [boardSearch, setBoardSearch] = useState('')
   const [renamingBoardId, setRenamingBoardId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
   const [folderRenameDraft, setFolderRenameDraft] = useState('')
+  const [collapsedFolderIds, setCollapsedFolderIds] = useState<string[]>([])
   const [sidebarContextMenu, setSidebarContextMenu] = useState<{ kind: 'board' | 'folder'; id: string; left: number; top: number } | null>(null)
   const [fileMenuOpen, setFileMenuOpen] = useState(false)
   const [hasFileActions, setHasFileActions] = useState(false)
@@ -5139,27 +7945,261 @@ export function FlowBoardPage() {
   const [dragOverBoardId, setDragOverBoardId] = useState<string | null>(null)
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null)
   const fileActionHandleRef = useRef<LocalFileActionHandle | null>(null)
+  const projectStructureSyncTimerRef = useRef<number | null>(null)
+  const flowDocumentRuntime = useMemo<FlowDocumentRuntime>(() => ({
+    mode: projectRuntimeMode,
+    directoryState: projectRuntimeMode === 'directory' ? directoryRuntimeState ?? undefined : undefined,
+    readLegacy: (id) => readFlowDocument(id),
+    writeLegacy: (_id, document) => {
+      writeFlowDocument(document)
+    },
+  }), [directoryRuntimeState, projectRuntimeMode])
 
-  const refreshBoardSummaries = useCallback(() => {
-    setBoardSummaries(listFlowDocuments())
-    setFlowFolders(listFlowFolders())
+  initFlowDocumentRuntime(flowDocumentRuntime)
+
+  const applyProjectSnapshotToSidebar = useCallback((snapshot: StoredFlowProjectSnapshot) => {
+    if (projectStructureSyncTimerRef.current) {
+      window.clearTimeout(projectStructureSyncTimerRef.current)
+      projectStructureSyncTimerRef.current = null
+    }
+
+    setBoardSummaries(sortBoardSummariesForSidebar(filterReservedBoardSummaries(snapshot.boards.map((board) => board.summary))))
+    setFlowFolders(
+      [...snapshot.folders].sort(
+        (left, right) => left.order - right.order || left.name.localeCompare(right.name, 'zh-Hans-CN'),
+      ),
+    )
   }, [])
 
-  const handleOpenBoard = useCallback((nextFlowId: string) => {
+  const refreshBoardSummaries = useCallback(() => {
+    if (projectRuntimeMode === 'directory') {
+      setBoardSummaries((currentSummaries) =>
+        sortBoardSummariesForSidebar(
+          currentSummaries.map((summary) => {
+            const document = getFlowDocument(summary.id)
+
+            if (!document) {
+              return summary
+            }
+
+            return {
+              ...summary,
+              title: document.title,
+              updatedAt: document.updatedAt,
+              canvasColor: document.canvasColor,
+              nodeCount: document.nodes.length,
+              edgeCount: document.edges.length,
+            }
+          }),
+        ),
+      )
+      return
+    }
+
+    const currentProjectSnapshot = readCurrentFlowProjectSnapshot()
+
+    if (currentProjectSnapshot && currentProjectSnapshot.boards.length > 0) {
+      setBoardSummaries(
+        filterReservedBoardSummaries(currentProjectSnapshot.boards
+          .map((board) => {
+            const document = readFlowDocument(board.summary.id)
+
+            return {
+              ...board.summary,
+              title: document.title,
+              updatedAt: document.updatedAt,
+              canvasColor: document.canvasColor,
+              nodeCount: document.nodes.length,
+              edgeCount: document.edges.length,
+            }
+          }))
+          .sort((left, right) => {
+            if (left.pinned !== right.pinned) {
+              return left.pinned ? -1 : 1
+            }
+
+            if (left.order !== right.order) {
+              return left.order - right.order
+            }
+
+            return left.title.localeCompare(right.title, 'zh-Hans-CN') || left.id.localeCompare(right.id)
+          }),
+      )
+      setFlowFolders(currentProjectSnapshot.folders)
+      return
+    }
+
+    setBoardSummaries(filterReservedBoardSummaries(listFlowDocuments()))
+    setFlowFolders(currentProjectSnapshot?.folders ?? listFlowFolders())
+  }, [projectRuntimeMode])
+
+  const visibleBoardSummaries = useMemo(
+    () => filterReservedBoardSummaries(boardSummaries),
+    [boardSummaries],
+  )
+
+  useEffect(() => {
+    if (visibleBoardSummaries.length === boardSummaries.length) {
+      return
+    }
+
+    setBoardSummaries(visibleBoardSummaries)
+  }, [boardSummaries, visibleBoardSummaries])
+
+  const activeFlowId = useMemo(() => {
+    if (queryFlowId && visibleBoardSummaries.some((summary) => summary.id === queryFlowId)) {
+      return queryFlowId
+    }
+
+    return visibleBoardSummaries[0]?.id ?? null
+  }, [queryFlowId, visibleBoardSummaries])
+
+  const navigateToBoard = useCallback((nextFlowId: string | null, replace = false) => {
     setFileMenuOpen(false)
     const nextParams = new URLSearchParams(searchParams)
-    nextParams.set('id', nextFlowId)
+
+    if (nextFlowId) {
+      nextParams.set('id', nextFlowId)
+    } else {
+      nextParams.delete('id')
+    }
+
     nextParams.delete('embed')
     nextParams.delete('readonly')
-    navigate(`/flow?${nextParams.toString()}`)
+    const nextQuery = nextParams.toString()
+    navigate(nextQuery ? `/flow?${nextQuery}` : '/flow', { replace })
   }, [navigate, searchParams])
+
+  const handleOpenBoard = useCallback((nextFlowId: string) => {
+    navigateToBoard(nextFlowId)
+  }, [navigateToBoard])
+
+  useEffect(() => {
+    if (!queryFlowId || !reservedBoardIds.has(queryFlowId) || typeof window === 'undefined') {
+      return
+    }
+
+    const nextFlowId = visibleBoardSummaries[0]?.id ?? null
+    const nextUrl = new URL(window.location.href)
+
+    if (nextFlowId) {
+      nextUrl.searchParams.set('id', nextFlowId)
+    } else {
+      nextUrl.searchParams.delete('id')
+    }
+
+    nextUrl.searchParams.delete('embed')
+    nextUrl.searchParams.delete('readonly')
+    window.location.replace(nextUrl.toString())
+  }, [queryFlowId, visibleBoardSummaries])
+
+  useEffect(() => {
+    if (queryFlowId && !visibleBoardSummaries.some((summary) => summary.id === queryFlowId)) {
+      const nextParams = new URLSearchParams(searchParams)
+
+      if (activeFlowId) {
+        nextParams.set('id', activeFlowId)
+      } else {
+        nextParams.delete('id')
+      }
+
+      nextParams.delete('embed')
+      nextParams.delete('readonly')
+      const nextQuery = nextParams.toString()
+      navigate(nextQuery ? `/flow?${nextQuery}` : '/flow', { replace: true })
+      return
+    }
+
+    if (!queryFlowId && activeFlowId) {
+      const nextParams = new URLSearchParams(searchParams)
+      nextParams.set('id', activeFlowId)
+      nextParams.delete('embed')
+      nextParams.delete('readonly')
+      navigate(`/flow?${nextParams.toString()}`, { replace: true })
+    }
+  }, [activeFlowId, navigate, queryFlowId, searchParams, visibleBoardSummaries])
+
+  useEffect(() => {
+    if (projectRuntimeMode === 'directory') {
+      return
+    }
+
+    const projectInfo = readPersistedProjectInfo()
+
+    writeCurrentFlowProjectSnapshot(
+      buildFlowProjectSnapshot({
+        projectId: projectInfo.id,
+        projectTitle: projectInfo.title,
+        lastFlowId: activeFlowId ?? undefined,
+        folders: flowFolders,
+        summaries: visibleBoardSummaries,
+      }),
+    )
+  }, [activeFlowId, flowFolders, projectRuntimeMode, visibleBoardSummaries])
+
+  const queueProjectStructureSync = useCallback(() => {
+    if (projectStructureSyncTimerRef.current) {
+      window.clearTimeout(projectStructureSyncTimerRef.current)
+    }
+
+    projectStructureSyncTimerRef.current = window.setTimeout(() => {
+      projectStructureSyncTimerRef.current = null
+      void fileActionHandleRef.current?.saveIfLinked?.()
+    }, 80)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (projectStructureSyncTimerRef.current) {
+        window.clearTimeout(projectStructureSyncTimerRef.current)
+        projectStructureSyncTimerRef.current = null
+      }
+    }
+  }, [])
 
   const handleCreateBoard = useCallback(() => {
     const nextFlowId = `flow-${nanoid(8)}`
-    createFlowDocument(nextFlowId)
-    refreshBoardSummaries()
+    const nextDocument = projectRuntimeMode === 'directory'
+      ? {
+          ...getDefaultFlowDocument(nextFlowId),
+          updatedAt: new Date().toISOString(),
+        }
+      : createFlowDocument(nextFlowId)
+
+    if (projectRuntimeMode === 'directory') {
+      setDirectoryRuntimeState((currentState) => ({
+        boardRuntimeById: {
+          ...(currentState?.boardRuntimeById ?? {}),
+          [nextFlowId]: {
+            doc: nextDocument,
+            dirty: true,
+          },
+        },
+        boardPathById: {
+          ...(currentState?.boardPathById ?? {}),
+        },
+      }))
+    }
+
+    setBoardSummaries((currentSummaries) =>
+      sortBoardSummariesForSidebar([
+        ...currentSummaries,
+        {
+          id: nextDocument.id,
+          title: nextDocument.title,
+          updatedAt: nextDocument.updatedAt,
+          pinned: false,
+          order: currentSummaries.reduce((maxOrder, summary) => Math.max(maxOrder, summary.order), -1) + 1,
+          canvasColor: nextDocument.canvasColor,
+          nodeCount: nextDocument.nodes.length,
+          edgeCount: nextDocument.edges.length,
+          previewNodes: [],
+        },
+      ]),
+    )
+    queueProjectStructureSync()
     handleOpenBoard(nextFlowId)
-  }, [handleOpenBoard, refreshBoardSummaries])
+  }, [handleOpenBoard, projectRuntimeMode, queueProjectStructureSync])
 
   const handleCreateFolder = useCallback(() => {
     const nextName = window.prompt('输入文件夹名称', `新建文件夹 ${flowFolders.length + 1}`)?.trim()
@@ -5168,25 +8208,31 @@ export function FlowBoardPage() {
       return
     }
 
-    createFlowFolder(nextName)
-    refreshBoardSummaries()
-  }, [flowFolders.length, refreshBoardSummaries])
+    const nextFolder = projectRuntimeMode === 'directory'
+      ? createDirectoryFolder(nextName, flowFolders.length)
+      : createFlowFolder(nextName)
+    setFlowFolders((currentFolders) =>
+      [...currentFolders, nextFolder].sort((left, right) => left.order - right.order || left.name.localeCompare(right.name, 'zh-Hans-CN')),
+    )
+    queueProjectStructureSync()
+  }, [flowFolders.length, projectRuntimeMode, queueProjectStructureSync])
 
   const handleRegisterFileActions = useCallback((handle: LocalFileActionHandle | null) => {
     fileActionHandleRef.current = handle
     setHasFileActions(!!handle)
   }, [])
 
-  const handleLocalFileStateChange = useCallback((state: { flowId: string; fileName: string }) => {
+  const handleLocalFileStateChange = useCallback((state: { projectId: string; fileName: string; lastFlowId?: string }) => {
     if (!state.fileName) {
       return
     }
 
     setRecentLocalFiles(
       upsertRecentLocalFile({
-        flowId: state.flowId,
+        projectId: state.projectId,
         fileName: state.fileName,
         updatedAt: new Date().toISOString(),
+        lastFlowId: state.lastFlowId,
       }),
     )
   }, [])
@@ -5195,13 +8241,13 @@ export function FlowBoardPage() {
     const keyword = boardSearch.trim().toLowerCase()
 
     if (!keyword) {
-      return boardSummaries
+      return visibleBoardSummaries
     }
 
-    return boardSummaries.filter((summary) =>
+    return visibleBoardSummaries.filter((summary) =>
       summary.title.toLowerCase().includes(keyword) || summary.id.toLowerCase().includes(keyword),
     )
-  }, [boardSearch, boardSummaries])
+  }, [boardSearch, visibleBoardSummaries])
 
   const pinnedBoardSummaries = useMemo(
     () => filteredBoardSummaries.filter((summary) => summary.pinned),
@@ -5255,22 +8301,37 @@ export function FlowBoardPage() {
       return
     }
 
-    const document = readFlowDocument(boardId)
+    const document = getFlowDocument(boardId)
+
+    if (!document) {
+      handleCancelRename()
+      return
+    }
+
     const nextDocument = {
       ...document,
       title: nextTitle,
       updatedAt: new Date().toISOString(),
     }
 
-    writeFlowDocument(nextDocument)
+    setFlowDocument(boardId, nextDocument)
     refreshBoardSummaries()
+    queueProjectStructureSync()
     handleCancelRename()
-  }, [handleCancelRename, refreshBoardSummaries, renameDraft])
+  }, [handleCancelRename, queueProjectStructureSync, refreshBoardSummaries, renameDraft])
 
   const handleStartFolderRename = useCallback((folder: StoredFlowFolder) => {
     setRenamingFolderId(folder.id)
     setFolderRenameDraft(folder.name)
     setSidebarContextMenu(null)
+  }, [])
+
+  const handleToggleFolderCollapse = useCallback((folderId: string) => {
+    setCollapsedFolderIds((currentValue) =>
+      currentValue.includes(folderId)
+        ? currentValue.filter((value) => value !== folderId)
+        : [...currentValue, folderId],
+    )
   }, [])
 
   const handleSubmitFolderRename = useCallback((folderId: string) => {
@@ -5281,10 +8342,15 @@ export function FlowBoardPage() {
       return
     }
 
-    renameFlowFolder(folderId, nextName)
-    refreshBoardSummaries()
+    if (projectRuntimeMode !== 'directory') {
+      renameFlowFolder(folderId, nextName)
+    }
+    setFlowFolders((currentFolders) =>
+      currentFolders.map((folder) => (folder.id === folderId ? { ...folder, name: nextName } : folder)),
+    )
+    queueProjectStructureSync()
     handleCancelRename()
-  }, [folderRenameDraft, handleCancelRename, refreshBoardSummaries])
+  }, [folderRenameDraft, handleCancelRename, projectRuntimeMode, queueProjectStructureSync])
 
   const handleDeleteBoard = useCallback((boardId: string) => {
     const summary = boardSummaries.find((item) => item.id === boardId)
@@ -5298,25 +8364,46 @@ export function FlowBoardPage() {
     }
 
     const remainingSummaries = boardSummaries.filter((item) => item.id !== boardId)
-    deleteFlowDocument(boardId)
+
+    if (projectRuntimeMode === 'directory') {
+      setDirectoryRuntimeState((currentState) => {
+        if (!currentState) {
+          return currentState
+        }
+
+        const nextBoardRuntimeById = { ...currentState.boardRuntimeById }
+        const nextBoardPathById = { ...currentState.boardPathById }
+
+        delete nextBoardRuntimeById[boardId]
+        delete nextBoardPathById[boardId]
+
+        return {
+          boardRuntimeById: nextBoardRuntimeById,
+          boardPathById: nextBoardPathById,
+        }
+      })
+    } else {
+      deleteFlowDocument(boardId)
+    }
+
     setBoardSummaries(remainingSummaries)
     handleCancelRename()
     setSidebarContextMenu(null)
 
-    if (flowId !== boardId) {
+    if (activeFlowId !== boardId) {
+      queueProjectStructureSync()
       return
     }
 
     if (remainingSummaries.length > 0) {
       handleOpenBoard(remainingSummaries[0].id)
+      queueProjectStructureSync()
       return
     }
 
-    const nextFlowId = `flow-${nanoid(8)}`
-    createFlowDocument(nextFlowId)
-    refreshBoardSummaries()
-    handleOpenBoard(nextFlowId)
-  }, [boardSummaries, flowId, handleCancelRename, handleOpenBoard, refreshBoardSummaries])
+    navigateToBoard(null)
+    queueProjectStructureSync()
+  }, [activeFlowId, boardSummaries, handleCancelRename, handleOpenBoard, navigateToBoard, projectRuntimeMode, queueProjectStructureSync])
 
   const handleDeleteFolder = useCallback((folderId: string) => {
     const activeFolder = flowFolders.find((folder) => folder.id === folderId)
@@ -5329,11 +8416,17 @@ export function FlowBoardPage() {
       return
     }
 
-    deleteFlowFolder(folderId)
-    refreshBoardSummaries()
+    if (projectRuntimeMode !== 'directory') {
+      deleteFlowFolder(folderId)
+    }
+    setFlowFolders((currentFolders) => currentFolders.filter((folder) => folder.id !== folderId))
+    setBoardSummaries((currentSummaries) =>
+      currentSummaries.map((summary) => (summary.folderId === folderId ? { ...summary, folderId: undefined } : summary)),
+    )
+    queueProjectStructureSync()
     handleCancelRename()
     setSidebarContextMenu(null)
-  }, [flowFolders, handleCancelRename, refreshBoardSummaries])
+  }, [flowFolders, handleCancelRename, projectRuntimeMode, queueProjectStructureSync])
 
   const handleToggleBoardPin = useCallback((boardId: string) => {
     const currentSummary = boardSummaries.find((summary) => summary.id === boardId)
@@ -5342,20 +8435,59 @@ export function FlowBoardPage() {
       return
     }
 
-    setFlowPinned(boardId, !currentSummary.pinned)
-    setBoardSummaries(listFlowDocuments())
+    if (projectRuntimeMode !== 'directory') {
+      setFlowPinned(boardId, !currentSummary.pinned)
+    }
+    setBoardSummaries((currentSummaries) =>
+      sortBoardSummariesForSidebar(
+        currentSummaries.map((summary) =>
+          summary.id === boardId
+            ? {
+                ...summary,
+                pinned: !currentSummary.pinned,
+              }
+            : summary,
+        ),
+      ),
+    )
+    queueProjectStructureSync()
     setSidebarContextMenu(null)
-  }, [boardSummaries])
+  }, [boardSummaries, projectRuntimeMode, queueProjectStructureSync])
 
   const handleMoveBoardToFolder = useCallback((boardId: string, folderId?: string) => {
-    setFlowFolder(boardId, folderId)
-    refreshBoardSummaries()
+    if (projectRuntimeMode !== 'directory') {
+      setFlowFolder(boardId, folderId)
+    }
+    setBoardSummaries((currentSummaries) =>
+      currentSummaries.map((summary) => (summary.id === boardId ? { ...summary, folderId } : summary)),
+    )
+    queueProjectStructureSync()
     setSidebarContextMenu(null)
-  }, [refreshBoardSummaries])
+  }, [projectRuntimeMode, queueProjectStructureSync])
 
-  const handleDocumentPersist = useCallback(() => {
-    refreshBoardSummaries()
-  }, [refreshBoardSummaries])
+  const handleDocumentPersist = useCallback((document: StoredFlowDocument) => {
+    setBoardSummaries((currentSummaries) =>
+      sortBoardSummariesForSidebar(
+        currentSummaries.map((summary) => (
+          summary.id === document.id
+            ? {
+                ...summary,
+                title: document.title,
+                updatedAt: document.updatedAt,
+                canvasColor: document.canvasColor,
+                nodeCount: document.nodes.length,
+                edgeCount: document.edges.length,
+              }
+            : summary
+        )),
+      ),
+    )
+  }, [])
+
+  const handleDirectoryRuntimeLoad = useCallback((nextDirectoryRuntimeState: DirectoryRuntimeState) => {
+    setDirectoryRuntimeState(nextDirectoryRuntimeState)
+    setProjectRuntimeMode('directory')
+  }, [])
 
   const handleBoardDrop = useCallback((targetBoardId: string) => {
     if (!draggingBoardId || draggingBoardId === targetBoardId) {
@@ -5408,38 +8540,56 @@ export function FlowBoardPage() {
           : left.order - right.order
       })
 
-      setFlowOrders(nextSummaries.map((summary) => summary.id))
-      return listFlowDocuments()
+      const normalizedSummaries = nextSummaries.map((summary, index) => ({
+        ...summary,
+        order: index,
+      }))
+
+      if (projectRuntimeMode !== 'directory') {
+        setFlowOrders(normalizedSummaries.map((summary) => summary.id))
+      }
+      return sortBoardSummariesForSidebar(normalizedSummaries)
     })
 
+    queueProjectStructureSync()
     setDragOverBoardId(null)
     setDraggingBoardId(null)
     setDragOverFolderId(null)
-  }, [draggingBoardId])
+  }, [draggingBoardId, projectRuntimeMode, queueProjectStructureSync])
 
   const handleDropBoardIntoFolder = useCallback((folderId: string) => {
     if (!draggingBoardId) {
       return
     }
 
-    setFlowFolder(draggingBoardId, folderId)
-    refreshBoardSummaries()
+    if (projectRuntimeMode !== 'directory') {
+      setFlowFolder(draggingBoardId, folderId)
+    }
+    setBoardSummaries((currentSummaries) =>
+      currentSummaries.map((summary) => (summary.id === draggingBoardId ? { ...summary, folderId } : summary)),
+    )
+    queueProjectStructureSync()
     setDragOverFolderId(null)
     setDragOverBoardId(null)
     setDraggingBoardId(null)
-  }, [draggingBoardId, refreshBoardSummaries])
+  }, [draggingBoardId, projectRuntimeMode, queueProjectStructureSync])
 
   const handleDropBoardOutOfFolder = useCallback(() => {
     if (!draggingBoardId) {
       return
     }
 
-    setFlowFolder(draggingBoardId, undefined)
-    refreshBoardSummaries()
+    if (projectRuntimeMode !== 'directory') {
+      setFlowFolder(draggingBoardId, undefined)
+    }
+    setBoardSummaries((currentSummaries) =>
+      currentSummaries.map((summary) => (summary.id === draggingBoardId ? { ...summary, folderId: undefined } : summary)),
+    )
+    queueProjectStructureSync()
     setDragOverFolderId(null)
     setDragOverBoardId(null)
     setDraggingBoardId(null)
-  }, [draggingBoardId, refreshBoardSummaries])
+  }, [draggingBoardId, projectRuntimeMode, queueProjectStructureSync])
 
   useEffect(() => {
     if (!sidebarContextMenu && !fileMenuOpen) {
@@ -5457,11 +8607,12 @@ export function FlowBoardPage() {
 
   const renderBoardItem = useCallback((summary: StoredFlowSummary) => (
     <div
-      className={`flow-sidebar__item${summary.id === flowId ? ' flow-sidebar__item--active' : ''}${dragOverBoardId === summary.id ? ' flow-sidebar__item--drag-over' : ''}`}
+      className={`flow-sidebar__item${summary.id === activeFlowId ? ' flow-sidebar__item--active' : ''}${dragOverBoardId === summary.id ? ' flow-sidebar__item--drag-over' : ''}`}
       draggable
       key={summary.id}
       onContextMenu={(event) => {
         event.preventDefault()
+        event.stopPropagation()
         setSidebarContextMenu({
           kind: 'board',
           id: summary.id,
@@ -5498,9 +8649,7 @@ export function FlowBoardPage() {
         onClick={() => handleOpenBoard(summary.id)}
         type="button"
       >
-        <div
-          className={`flow-sidebar__thumbnail flow-sidebar__thumbnail--${summary.canvasColor ?? 'mist'}`}
-        >
+        <div className="flow-sidebar__thumbnail">
           <span className="flow-sidebar__item-title">{summary.title}</span>
         </div>
       </button>
@@ -5527,9 +8676,9 @@ export function FlowBoardPage() {
       ) : null}
     </div>
   ), [
+    activeFlowId,
     dragOverBoardId,
     draggingBoardId,
-    flowId,
     handleBoardDrop,
     handleCancelRename,
     handleOpenBoard,
@@ -5540,6 +8689,7 @@ export function FlowBoardPage() {
 
   const renderFolderSection = useCallback((folder: StoredFlowFolder) => {
     const folderBoards = regularBoardSummaries.filter((summary) => summary.folderId === folder.id)
+    const isCollapsed = collapsedFolderIds.includes(folder.id)
 
     if (folderBoards.length === 0 && boardSearch.trim()) {
       return null
@@ -5572,42 +8722,57 @@ export function FlowBoardPage() {
           handleDropBoardIntoFolder(folder.id)
         }}
       >
-        {renamingFolderId === folder.id ? (
-          <input
-            autoFocus
-            className="flow-sidebar__rename-input"
-            onBlur={() => handleSubmitFolderRename(folder.id)}
-            onChange={(event) => setFolderRenameDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                handleSubmitFolderRename(folder.id)
-              }
+        <div className="flow-sidebar__folder-header">
+          {renamingFolderId === folder.id ? (
+            <input
+              autoFocus
+              className="flow-sidebar__rename-input flow-sidebar__rename-input--folder"
+              onBlur={() => handleSubmitFolderRename(folder.id)}
+              onChange={(event) => setFolderRenameDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  handleSubmitFolderRename(folder.id)
+                }
 
-              if (event.key === 'Escape') {
-                event.preventDefault()
-                handleCancelRename()
-              }
-            }}
-            value={folderRenameDraft}
-          />
-        ) : (
-          <p className="flow-sidebar__group-label">{folder.name}</p>
-        )}
-
-        <div className="flow-sidebar__group-list">
-          {folderBoards.map(renderBoardItem)}
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  handleCancelRename()
+                }
+              }}
+              value={folderRenameDraft}
+            />
+          ) : (
+            <button
+              className="flow-sidebar__folder-title"
+              onClick={() => handleToggleFolderCollapse(folder.id)}
+              type="button"
+            >
+              <span>{folder.name}</span>
+              <span className={`flow-sidebar__folder-chevron${isCollapsed ? ' flow-sidebar__folder-chevron--collapsed' : ''}`} aria-hidden="true">
+                ⌄
+              </span>
+            </button>
+          )}
         </div>
+
+        {!isCollapsed ? (
+          <div className="flow-sidebar__group-list">
+            {folderBoards.map(renderBoardItem)}
+          </div>
+        ) : null}
       </section>
     )
   }, [
     boardSearch,
+    collapsedFolderIds,
     dragOverFolderId,
     draggingBoardId,
     folderRenameDraft,
     handleCancelRename,
     handleDropBoardIntoFolder,
     handleSubmitFolderRename,
+    handleToggleFolderCollapse,
     regularBoardSummaries,
     renderBoardItem,
     renamingFolderId,
@@ -5669,11 +8834,41 @@ export function FlowBoardPage() {
                 className="flow-sidebar__file-menu-item"
                 onClick={() => {
                   setFileMenuOpen(false)
+                  void fileActionHandleRef.current?.createBlankProject()
+                }}
+                type="button"
+              >
+                <span className="flow-sidebar__file-menu-title">新建空白项目</span>
+              </button>
+              <button
+                className="flow-sidebar__file-menu-item"
+                onClick={() => {
+                  setFileMenuOpen(false)
                   void fileActionHandleRef.current?.open()
                 }}
                 type="button"
               >
-                <span className="flow-sidebar__file-menu-title">打开文件</span>
+                <span className="flow-sidebar__file-menu-title">打开项目</span>
+              </button>
+              <button
+                className="flow-sidebar__file-menu-item"
+                onClick={() => {
+                  setFileMenuOpen(false)
+                  void fileActionHandleRef.current?.exportBoard()
+                }}
+                type="button"
+              >
+                <span className="flow-sidebar__file-menu-title">导出当前白板</span>
+              </button>
+              <button
+                className="flow-sidebar__file-menu-item"
+                onClick={() => {
+                  setFileMenuOpen(false)
+                  void fileActionHandleRef.current?.importBoard()
+                }}
+                type="button"
+              >
+                <span className="flow-sidebar__file-menu-title">导入单白板</span>
               </button>
               <button
                 className="flow-sidebar__file-menu-item"
@@ -5706,15 +8901,15 @@ export function FlowBoardPage() {
                 <span className="flow-sidebar__file-menu-title">选择工作目录</span>
               </button>
               <div className="flow-sidebar__file-menu-section">
-                <p className="flow-sidebar__file-menu-label">最近文件</p>
+                <p className="flow-sidebar__file-menu-label">最近项目</p>
                 {recentLocalFiles.length > 0 ? (
                   recentLocalFiles.map((entry) => (
                     <button
-                      className={`flow-sidebar__file-menu-item${entry.flowId === flowId ? ' flow-sidebar__file-menu-item--active' : ''}`}
-                      key={`${entry.flowId}:${entry.fileName}`}
+                      className={`flow-sidebar__file-menu-item${entry.lastFlowId === activeFlowId ? ' flow-sidebar__file-menu-item--active' : ''}`}
+                      key={`${entry.projectId}:${entry.fileName}`}
                       onClick={() => {
                         setFileMenuOpen(false)
-                        handleOpenBoard(entry.flowId)
+                        void fileActionHandleRef.current?.openRecentProject(entry.projectId, entry.lastFlowId)
                       }}
                       type="button"
                     >
@@ -5865,14 +9060,20 @@ export function FlowBoardPage() {
       <div className="flow-page__main">
         <ReactFlowProvider>
           <FlowEditor
-            boardSummaries={boardSummaries}
-            flowId={flowId}
+            boardSummaries={visibleBoardSummaries}
+            flowFolders={flowFolders}
+            flowId={activeFlowId}
             isEmbedMode={isEmbedMode}
             isReadonly={isReadonly}
-            key={`${flowId}:${isEmbedMode}:${isReadonly}`}
+            key={`${activeFlowId ?? 'empty'}:${isEmbedMode}:${isReadonly}`}
+            onCreateBoardRequest={handleCreateBoard}
+            onDirectoryRuntimeLoad={handleDirectoryRuntimeLoad}
             onDocumentPersist={handleDocumentPersist}
             onFileActionHandleChange={handleRegisterFileActions}
             onLocalFileStateChange={handleLocalFileStateChange}
+            onNavigateToBoard={navigateToBoard}
+            onProjectSnapshotReplace={applyProjectSnapshotToSidebar}
+            projectRuntimeMode={projectRuntimeMode}
           />
         </ReactFlowProvider>
       </div>

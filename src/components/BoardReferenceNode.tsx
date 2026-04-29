@@ -1,18 +1,28 @@
+import { memo, type MouseEvent } from 'react'
 import { Handle, Position, type NodeProps } from 'reactflow'
+import { useVerifyNodeRenderDuringDrag } from './dragRenderVerification'
+import { useNodeVisualState } from './nodeVisualInteractionStore'
 
 export type BoardReferenceNodeData = {
   title: string
   boardId: string
   canvasColor?: string
-  connectionHint?: boolean
   onPreviewBoard?: () => void
   onOpenBoard?: () => void
   readOnly?: boolean
 }
 
-export function BoardReferenceNode({ data }: NodeProps<BoardReferenceNodeData>) {
+function BoardReferenceNodeComponent({ data, id }: NodeProps<BoardReferenceNodeData>) {
+  useVerifyNodeRenderDuringDrag(id, 'BoardReferenceNode')
+  const { connectionHint } = useNodeVisualState(id)
+
+  function handlePreview(event: MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation()
+    data.onPreviewBoard?.()
+  }
+
   return (
-    <div className={`board-node${data.connectionHint ? ' editable-node--connection-target' : ''}`}>
+    <div className={`board-node${connectionHint ? ' editable-node--connection-target' : ''}`}>
       <Handle className="editable-node__target editable-node__target--left" id="left-target" position={Position.Left} type="target" />
       <Handle className="editable-node__target editable-node__target--right" id="right-target" position={Position.Right} type="target" />
       <Handle className="editable-node__target editable-node__target--top" id="top-target" position={Position.Top} type="target" />
@@ -25,22 +35,33 @@ export function BoardReferenceNode({ data }: NodeProps<BoardReferenceNodeData>) 
 
       <button
         className={`board-node__preview board-node__preview--${data.canvasColor ?? 'mist'} nodrag nopan`}
-        onClick={() => data.onPreviewBoard?.()}
+        onClick={handlePreview}
         type="button"
       >
-        <div className="board-node__badge">{'\u753b\u5e03'}</div>
+        <div className="board-node__badge">画布</div>
         <div className="board-node__title">{data.title}</div>
       </button>
       <div className="board-node__footer">
-        <span className="board-node__meta">{`ID \u00b7 ${data.boardId}`}</span>
+        <span className="board-node__meta">{`ID · ${data.boardId}`}</span>
         <button
           className="board-node__open nodrag nopan"
-          onClick={() => data.onPreviewBoard?.()}
+          onClick={handlePreview}
           type="button"
         >
-          {'\u9884\u89c8'}
+          预览
         </button>
       </div>
     </div>
   )
 }
+
+function areBoardReferenceNodePropsEqual(prev: NodeProps<BoardReferenceNodeData>, next: NodeProps<BoardReferenceNodeData>) {
+  return (
+    prev.data.title === next.data.title &&
+    prev.data.boardId === next.data.boardId &&
+    prev.data.canvasColor === next.data.canvasColor &&
+    prev.data.readOnly === next.data.readOnly
+  )
+}
+
+export const BoardReferenceNode = memo(BoardReferenceNodeComponent, areBoardReferenceNodePropsEqual)

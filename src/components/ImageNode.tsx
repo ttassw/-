@@ -1,24 +1,43 @@
-﻿import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import { Handle, Position, type NodeProps } from 'reactflow'
-import type { ImageAssetVariant } from '../lib/imageAssetStorage'
 import type { StoredImageOverlayStroke } from '../lib/flowStorage'
+import {
+  createImageOverlayPreviewDataUrl,
+  drawStoredImageOverlayStroke,
+  normalizeImageOverlayPoint,
+} from '../lib/imageOverlayPreview'
+import { chooseImageVariant, fitImageNodeSize } from '../lib/mediaNodeBuilders'
+import { useVerifyNodeRenderDuringDrag } from './dragRenderVerification'
+import {
+  areCanvasPerformanceDiagnosticsEnabled,
+  recordCanvasPerformanceDiagnostic,
+} from './canvasPerformanceDiagnostics'
+import {
+  useImageAssetRecord,
+  useMediaPerformancePhase,
+  useMediaViewportZoom,
+} from './mediaRuntimeStore'
+import { useNodeVisualState } from './nodeVisualInteractionStore'
+import './media-node-handles.css'
 
 export type ImageToolMode = 'draw' | 'erase' | null
-
 type EditorMode = 'title' | null
 
 export type ImageNodeData = {
   title: string
   assetId?: string
   imageSrc?: string
-  resolvedImageSrc?: string
   naturalWidth: number
   naturalHeight: number
   overlayStrokes: StoredImageOverlayStroke[]
-  assetStatus?: 'loading' | 'ready' | 'missing'
-  renderVariant?: ImageAssetVariant
-  connectionHint?: boolean
-  activeTool?: ImageToolMode
   onTitleChange: (nextValue: string) => void
   onOverlayChange: (nextValue: StoredImageOverlayStroke[]) => void
   onToolChange?: (nextValue: ImageToolMode) => void
@@ -29,55 +48,9 @@ export type ImageNodeData = {
   readOnly?: boolean
 }
 
-function clamp(value: number, min: number, max: number) {
-  return Math.min(Math.max(value, min), max)
-}
-
-function drawStroke(
-  context: CanvasRenderingContext2D,
-  stroke: StoredImageOverlayStroke,
-  width: number,
-  height: number,
-) {
-  if (stroke.points.length === 0) {
-    return
-  }
-
-  const lineWidth = Math.max(2, stroke.size * Math.min(width, height))
-
-  context.save()
-  context.lineCap = 'round'
-  context.lineJoin = 'round'
-  context.lineWidth = lineWidth
-  context.globalCompositeOperation = stroke.mode === 'erase' ? 'destination-out' : 'source-over'
-  context.strokeStyle = stroke.color
-
-  if (stroke.points.length === 1) {
-    const point = stroke.points[0]
-    context.beginPath()
-    context.arc(point.x * width, point.y * height, lineWidth / 2, 0, Math.PI * 2)
-    context.fillStyle = stroke.mode === 'erase' ? '#000000' : stroke.color
-    context.fill()
-    context.restore()
-    return
-  }
-
-  context.beginPath()
-  stroke.points.forEach((point, index) => {
-    const x = point.x * width
-    const y = point.y * height
-
-    if (index === 0) {
-      context.moveTo(x, y)
-    } else {
-      context.lineTo(x, y)
-    }
-  })
-  context.stroke()
-  context.restore()
-}
-
-export function ImageNode({ data }: NodeProps<ImageNodeData>) {
+function ImageNodeComponent({ data, id }: NodeProps<ImageNodeData>) {
+  useVerifyNodeRenderDuringDrag(id, 'ImageNode')
+  const diagnosticsEnabled = areCanvasPerformanceDiagnosticsEnabled()
   const titleInputRef = useRef<HTMLInputElement>(null)
   const mediaRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -87,14 +60,305 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
   const [draftTitle, setDraftTitle] = useState(data.title)
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
   const [draftStroke, setDraftStroke] = useState<StoredImageOverlayStroke | null>(null)
+  const { activeTool, connectionHint, renderMounted, runtimeVisible } = useNodeVisualState(id)
+  const shouldResolveImageAsset = renderMounted || runtimeVisible
+  const imageAsset = useImageAssetRecord(data.assetId, shouldResolveImageAsset)
+  const shouldTrackAssetVariant = runtimeVisible && !!data.assetId && !!imageAsset
+  const mediaPerformancePhase = useMediaPerformancePhase(shouldTrackAssetVariant)
+  const mediaViewportZoom = useMediaViewportZoom(shouldTrackAssetVariant)
+  const naturalWidth = imageAsset?.naturalWidth ?? data.naturalWidth
+  const naturalHeight = imageAsset?.naturalHeight ?? data.naturalHeight
+  const fittedSize = useMemo(
+    () => fitImageNodeSize(naturalWidth, naturalHeight),
+    [naturalHeight, naturalWidth],
+  )
+  const [stableVariant, setStableVariant] = useState<ReturnType<typeof chooseImageVariant> | null>(() =>
+    runtimeVisible && data.assetId && imageAsset
+      ? chooseImageVariant(
+          fittedSize.width,
+          fittedSize.height,
+          mediaViewportZoom,
+        )
+      : null,
+  )
+  const [displayedImageSrc, setDisplayedImageSrc] = useState(() => {
+    if (data.assetId) {
+      if (!imageAsset) {
+        return ''
+      }
 
-  const activeTool = data.activeTool ?? null
-  const displayedImageSrc = data.resolvedImageSrc ?? data.imageSrc ?? ''
+      const variant = stableVariant ?? 'thumb'
+
+      return (
+        imageAsset.variants[variant] ??
+        imageAsset.variants.medium ??
+        imageAsset.variants.thumb ??
+        imageAsset.variants.full
+      )
+    }
+
+    return data.imageSrc ?? ''
+  })
+  const pendingLoadedImageSrcRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!diagnosticsEnabled) {
+      return
+    }
+
+    recordCanvasPerformanceDiagnostic({
+      kind: 'component-mount',
+      component: 'ImageNode',
+      nodeId: id,
+    })
+
+    return () => {
+      recordCanvasPerformanceDiagnostic({
+        kind: 'component-unmount',
+        component: 'ImageNode',
+        nodeId: id,
+      })
+    }
+  }, [diagnosticsEnabled, id])
+
+  useEffect(() => {
+    if (!diagnosticsEnabled) {
+      return
+    }
+
+    recordCanvasPerformanceDiagnostic(
+      {
+        kind: 'displayed-src-change',
+        component: 'ImageNode',
+        nodeId: id,
+        displayedImageSrc,
+      },
+      {
+        counter: 'imageDisplayedSrcChanges',
+      },
+    )
+  }, [diagnosticsEnabled, displayedImageSrc, id])
+
+  useEffect(() => {
+    if (!diagnosticsEnabled) {
+      return
+    }
+
+    const mediaElement = mediaRef.current
+
+    if (!mediaElement) {
+      return
+    }
+
+    const emitSize = () => {
+      const rect = mediaElement.getBoundingClientRect()
+      const style = window.getComputedStyle(mediaElement)
+      recordCanvasPerformanceDiagnostic({
+        kind: 'media-frame-layout',
+        component: 'ImageNode',
+        nodeId: id,
+        width: Number(rect.width.toFixed(2)),
+        height: Number(rect.height.toFixed(2)),
+        opacity: style.opacity,
+        visibility: style.visibility,
+      })
+    }
+
+    emitSize()
+    const observer = new ResizeObserver(emitSize)
+    observer.observe(mediaElement)
+    return () => observer.disconnect()
+  }, [diagnosticsEnabled, id])
+
+  const handleDisplayedImageElementRef = useCallback((node: HTMLImageElement | null) => {
+    if (!diagnosticsEnabled) {
+      return
+    }
+
+    recordCanvasPerformanceDiagnostic({
+      kind: 'dom-element',
+      component: 'ImageNode',
+      nodeId: id,
+      element: 'img',
+      mounted: !!node,
+      src: node?.currentSrc ?? node?.src ?? null,
+    })
+  }, [diagnosticsEnabled, id])
+
+  useEffect(() => {
+    if (!runtimeVisible) {
+      return
+    }
+
+    if (!data.assetId || !imageAsset) {
+      setStableVariant(null)
+      return
+    }
+
+    if (mediaPerformancePhase !== 'idle') {
+      return
+    }
+
+    const nextVariant = chooseImageVariant(
+      fittedSize.width,
+      fittedSize.height,
+      mediaViewportZoom,
+    )
+
+    setStableVariant((currentVariant) =>
+      currentVariant === nextVariant ? currentVariant : nextVariant,
+    )
+  }, [
+    data.assetId,
+    fittedSize.height,
+    fittedSize.width,
+    imageAsset,
+    runtimeVisible,
+    mediaPerformancePhase,
+    mediaViewportZoom,
+  ])
+
+  const candidateImageSrc = useMemo(() => {
+    if (data.assetId) {
+      if (!imageAsset) {
+        return renderMounted ? displayedImageSrc : ''
+      }
+
+      const variant = runtimeVisible ? (stableVariant ?? 'thumb') : 'thumb'
+
+      return (
+        imageAsset.variants[variant] ??
+        imageAsset.variants.medium ??
+        imageAsset.variants.thumb ??
+        imageAsset.variants.full
+      )
+    }
+
+    return data.imageSrc ?? ''
+  }, [data.assetId, data.imageSrc, displayedImageSrc, imageAsset, renderMounted, runtimeVisible, stableVariant])
+
+  useEffect(() => {
+    if (!diagnosticsEnabled) {
+      return
+    }
+
+    recordCanvasPerformanceDiagnostic(
+      {
+        kind: 'candidate-src-change',
+        component: 'ImageNode',
+        nodeId: id,
+        candidateImageSrc,
+        runtimeVisible,
+      },
+      {
+        counter: 'imageCandidateSrcChanges',
+      },
+    )
+  }, [candidateImageSrc, diagnosticsEnabled, id, runtimeVisible])
+
+  useEffect(() => {
+    if (!shouldResolveImageAsset) {
+      return
+    }
+
+    if (!candidateImageSrc) {
+      pendingLoadedImageSrcRef.current = null
+
+      if (mediaPerformancePhase === 'idle') {
+        setDisplayedImageSrc((currentSrc) => (currentSrc ? '' : currentSrc))
+      }
+
+      return
+    }
+
+    if (candidateImageSrc === displayedImageSrc) {
+      pendingLoadedImageSrcRef.current = null
+      return
+    }
+
+    let cancelled = false
+    const preloadImage = new window.Image()
+
+    const handleReady = () => {
+      if (cancelled) {
+        return
+      }
+
+      if (mediaPerformancePhase === 'idle' || !displayedImageSrc) {
+        pendingLoadedImageSrcRef.current = null
+        setDisplayedImageSrc((currentSrc) => (currentSrc === candidateImageSrc ? currentSrc : candidateImageSrc))
+        return
+      }
+
+      pendingLoadedImageSrcRef.current = candidateImageSrc
+      recordCanvasPerformanceDiagnostic(
+        {
+          kind: 'displayed-src-deferred',
+          component: 'ImageNode',
+          nodeId: id,
+          candidateImageSrc,
+          phase: mediaPerformancePhase,
+        },
+        {
+          counter: 'imageDeferredSrcChanges',
+        },
+      )
+    }
+
+    preloadImage.onload = handleReady
+    preloadImage.onerror = () => {
+      if (cancelled || pendingLoadedImageSrcRef.current !== candidateImageSrc) {
+        return
+      }
+
+      pendingLoadedImageSrcRef.current = null
+    }
+    preloadImage.src = candidateImageSrc
+
+    if (preloadImage.complete) {
+      handleReady()
+    }
+
+    return () => {
+      cancelled = true
+      preloadImage.onload = null
+      preloadImage.onerror = null
+    }
+  }, [candidateImageSrc, displayedImageSrc, mediaPerformancePhase, shouldResolveImageAsset])
+
+  useEffect(() => {
+    if (!shouldResolveImageAsset || !runtimeVisible || mediaPerformancePhase !== 'idle') {
+      return
+    }
+
+    const pendingLoadedImageSrc = pendingLoadedImageSrcRef.current
+
+    if (!pendingLoadedImageSrc || pendingLoadedImageSrc === displayedImageSrc) {
+      return
+    }
+
+    pendingLoadedImageSrcRef.current = null
+    setDisplayedImageSrc(pendingLoadedImageSrc)
+  }, [displayedImageSrc, mediaPerformancePhase, runtimeVisible, shouldResolveImageAsset])
+
+  const assetStatus = data.assetId ? (imageAsset ? 'ready' : 'loading') : data.imageSrc ? 'ready' : 'missing'
+  const titleValue = data.title.trim() || '图片节点'
   const renderedStrokes = useMemo(
     () => (draftStroke ? [...data.overlayStrokes, draftStroke] : data.overlayStrokes),
     [data.overlayStrokes, draftStroke],
   )
-  const shouldRenderOverlay = activeTool !== null || renderedStrokes.length > 0
+  const shouldRenderLiveOverlay = activeTool !== null || draftStroke !== null
+  const overlayPreviewSrc = useMemo(() => {
+    if (shouldRenderLiveOverlay || data.overlayStrokes.length === 0) {
+      return null
+    }
+
+    return createImageOverlayPreviewDataUrl(
+      data.overlayStrokes,
+      naturalWidth,
+      naturalHeight,
+    )
+  }, [data.overlayStrokes, naturalHeight, naturalWidth, shouldRenderLiveOverlay])
 
   useEffect(() => {
     if (activeEditor !== 'title') {
@@ -108,7 +372,7 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
   }, [activeEditor])
 
   useEffect(() => {
-    if (!shouldRenderOverlay) {
+    if (!shouldRenderLiveOverlay) {
       return
     }
 
@@ -131,10 +395,10 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
     observer.observe(mediaElement)
 
     return () => observer.disconnect()
-  }, [shouldRenderOverlay])
+  }, [shouldRenderLiveOverlay])
 
   useEffect(() => {
-    if (!shouldRenderOverlay) {
+    if (!shouldRenderLiveOverlay) {
       return
     }
 
@@ -160,9 +424,9 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
     context.clearRect(0, 0, canvasSize.width, canvasSize.height)
 
     for (const stroke of renderedStrokes) {
-      drawStroke(context, stroke, canvasSize.width, canvasSize.height)
+      drawStoredImageOverlayStroke(context, stroke, canvasSize.width, canvasSize.height)
     }
-  }, [canvasSize.height, canvasSize.width, renderedStrokes, shouldRenderOverlay])
+  }, [canvasSize.height, canvasSize.width, renderedStrokes, shouldRenderLiveOverlay])
 
   function beginTitleEditing() {
     if (data.readOnly) {
@@ -188,8 +452,8 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
     const rect = event.currentTarget.getBoundingClientRect()
 
     return {
-      x: clamp((event.clientX - rect.left) / rect.width, 0, 1),
-      y: clamp((event.clientY - rect.top) / rect.height, 0, 1),
+      x: normalizeImageOverlayPoint((event.clientX - rect.left) / rect.width),
+      y: normalizeImageOverlayPoint((event.clientY - rect.top) / rect.height),
     }
   }
 
@@ -249,28 +513,33 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
     setDraftStroke(null)
   }
 
-  const titleValue = data.title.trim() || '图片节点'
-
   return (
     <div
-      className={`editable-node image-node${data.connectionHint ? ' editable-node--connection-target' : ''}${
+      className={`editable-node image-node media-node${connectionHint ? ' editable-node--connection-target' : ''}${
         activeTool ? ' image-node--tool-active' : ''
       }`}
     >
-      <Handle className="editable-node__target editable-node__target--left" id="left-target" position={Position.Left} type="target" />
-      <Handle className="editable-node__target editable-node__target--right" id="right-target" position={Position.Right} type="target" />
-      <Handle className="editable-node__target editable-node__target--top" id="top-target" position={Position.Top} type="target" />
-      <Handle className="editable-node__target editable-node__target--bottom" id="bottom-target" position={Position.Bottom} type="target" />
+      <div className="media-node__handle-layer media-node__handle-layer--hitboxes">
+        <Handle className="media-node__handle-hitbox media-node__handle-hitbox--left" id="left-target" position={Position.Left} type="target" />
+        <Handle className="media-node__handle-hitbox media-node__handle-hitbox--right" id="right-target" position={Position.Right} type="target" />
+        <Handle className="media-node__handle-hitbox media-node__handle-hitbox--top" id="top-target" position={Position.Top} type="target" />
+        <Handle className="media-node__handle-hitbox media-node__handle-hitbox--bottom" id="bottom-target" position={Position.Bottom} type="target" />
+      </div>
 
-      <Handle className="editable-node__action editable-node__action--left" id="left-source" position={Position.Left} type="source" />
-      <Handle className="editable-node__action editable-node__action--right" id="right-source" position={Position.Right} type="source" />
-      <Handle className="editable-node__action editable-node__action--top" id="top-source" position={Position.Top} type="source" />
-      <Handle className="editable-node__action editable-node__action--bottom" id="bottom-source" position={Position.Bottom} type="source" />
+      <div className="media-node__handle-layer media-node__handle-layer--buttons">
+        <Handle className="media-node__handle-button media-node__handle-button--left" id="left-source" position={Position.Left} type="source" />
+        <Handle className="media-node__handle-button media-node__handle-button--right" id="right-source" position={Position.Right} type="source" />
+        <Handle className="media-node__handle-button media-node__handle-button--top" id="top-source" position={Position.Top} type="source" />
+        <Handle className="media-node__handle-button media-node__handle-button--bottom" id="bottom-source" position={Position.Bottom} type="source" />
+      </div>
 
-
+      <div className="media-node__content-layer">
       {activeEditor === 'title' && !data.readOnly ? (
         <input
-          className="image-node__title image-node__title--editing nodrag nopan"
+          ref={titleInputRef}
+          className="image-node__title image-node__title--editing media-node__title-layer nodrag nopan"
+          value={draftTitle}
+          placeholder="输入图片标题"
           onBlur={endEditing}
           onChange={(event) => {
             const nextTitle = event.target.value
@@ -280,14 +549,14 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
               commitTitle(nextTitle)
             }
           }}
+          onCompositionStart={() => {
+            isTitleComposingRef.current = true
+          }}
           onCompositionEnd={(event) => {
             isTitleComposingRef.current = false
             const nextTitle = event.currentTarget.value
             setDraftTitle(nextTitle)
             commitTitle(nextTitle)
-          }}
-          onCompositionStart={() => {
-            isTitleComposingRef.current = true
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
@@ -295,26 +564,24 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
               titleInputRef.current?.blur()
             }
           }}
-          placeholder="输入图片标题"
-          ref={titleInputRef}
-          value={draftTitle}
         />
       ) : (
         <button
-          className="image-node__title nodrag nopan"
+          type="button"
+          className="image-node__title media-node__title-layer nodrag nopan"
+          title="双击编辑图片标题"
           onDoubleClick={(event) => {
             event.stopPropagation()
             beginTitleEditing()
           }}
-          title="双击编辑图片标题"
-          type="button"
         >
           {titleValue}
         </button>
       )}
 
       <div
-        className="image-node__media-frame"
+        ref={mediaRef}
+        className="image-node__media-frame media-node__display-layer"
         onDoubleClick={(event) => {
           if (activeTool) {
             return
@@ -323,31 +590,59 @@ export function ImageNode({ data }: NodeProps<ImageNodeData>) {
           event.stopPropagation()
           data.onOpenViewer?.()
         }}
-        ref={mediaRef}
       >
         {displayedImageSrc ? (
           <img
             alt={titleValue}
             className="image-node__media"
             draggable={false}
+            decoding="async"
+            loading="lazy"
+            ref={handleDisplayedImageElementRef}
             src={displayedImageSrc}
           />
         ) : (
           <div className="image-node__placeholder">
-            {data.assetStatus === 'loading' ? '加载图片中...' : '图片不可用'}
+            {assetStatus === 'loading' ? '加载图片中…' : '图片暂不可用'}
           </div>
         )}
-        {shouldRenderOverlay ? (
+
+        {!shouldRenderLiveOverlay && overlayPreviewSrc ? (
+          <img
+            alt=""
+            aria-hidden="true"
+            className="image-node__overlay-preview"
+            draggable={false}
+            src={overlayPreviewSrc}
+          />
+        ) : null}
+
+        {shouldRenderLiveOverlay ? (
           <canvas
+            ref={canvasRef}
             className={`image-node__overlay${activeTool ? ' image-node__overlay--active' : ''}`}
-            onPointerCancel={finishStroke}
             onPointerDown={handleCanvasPointerDown}
             onPointerMove={handleCanvasPointerMove}
             onPointerUp={finishStroke}
-            ref={canvasRef}
+            onPointerCancel={finishStroke}
           />
         ) : null}
+      </div>
       </div>
     </div>
   )
 }
+
+function areImageNodePropsEqual(prev: NodeProps<ImageNodeData>, next: NodeProps<ImageNodeData>) {
+  return (
+    prev.data.title === next.data.title &&
+    prev.data.assetId === next.data.assetId &&
+    prev.data.imageSrc === next.data.imageSrc &&
+    prev.data.naturalWidth === next.data.naturalWidth &&
+    prev.data.naturalHeight === next.data.naturalHeight &&
+    prev.data.readOnly === next.data.readOnly &&
+    prev.data.overlayStrokes === next.data.overlayStrokes
+  )
+}
+
+export const ImageNode = memo(ImageNodeComponent, areImageNodePropsEqual)

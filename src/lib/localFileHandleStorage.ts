@@ -1,6 +1,15 @@
 const DB_NAME = 'role-flow-local-files'
 const STORE_NAME = 'handles'
 const WORKSPACE_DIRECTORY_KEY = '__workspace_directory__'
+const PROJECT_FILE_KEY = '__project_file__'
+
+function getRecentProjectHandleKey(projectId: string) {
+  return `project:${projectId}`
+}
+
+function getRecentProjectDirectoryHandleKey(projectId: string) {
+  return `project-dir:${projectId}`
+}
 
 function openDatabase(): Promise<IDBDatabase | null> {
   return new Promise((resolve) => {
@@ -137,6 +146,150 @@ export async function deleteWorkspaceDirectoryHandle() {
   await new Promise<void>((resolve) => {
     const transaction = database.transaction(STORE_NAME, 'readwrite')
     transaction.objectStore(STORE_NAME).delete(WORKSPACE_DIRECTORY_KEY)
+    transaction.oncomplete = () => {
+      database.close()
+      resolve()
+    }
+    transaction.onerror = () => {
+      database.close()
+      resolve()
+    }
+  })
+}
+
+export async function getProjectFileHandle(): Promise<FileSystemFileHandle | null> {
+  const database = await openDatabase()
+
+  if (!database) {
+    return null
+  }
+
+  return new Promise((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readonly')
+    const store = transaction.objectStore(STORE_NAME)
+    const request = store.get(PROJECT_FILE_KEY)
+
+    request.onsuccess = () => {
+      resolve((request.result as FileSystemFileHandle | undefined) ?? null)
+    }
+    request.onerror = () => resolve(null)
+    transaction.oncomplete = () => database.close()
+  })
+}
+
+export async function setProjectFileHandle(handle: FileSystemFileHandle) {
+  const database = await openDatabase()
+
+  if (!database) {
+    return
+  }
+
+  await new Promise<void>((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite')
+    transaction.objectStore(STORE_NAME).put(handle, PROJECT_FILE_KEY)
+    transaction.oncomplete = () => {
+      database.close()
+      resolve()
+    }
+    transaction.onerror = () => {
+      database.close()
+      resolve()
+    }
+  })
+}
+
+export async function deleteProjectFileHandle() {
+  const database = await openDatabase()
+
+  if (!database) {
+    return
+  }
+
+  await new Promise<void>((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite')
+    transaction.objectStore(STORE_NAME).delete(PROJECT_FILE_KEY)
+    transaction.oncomplete = () => {
+      database.close()
+      resolve()
+    }
+    transaction.onerror = () => {
+      database.close()
+      resolve()
+    }
+  })
+}
+
+export async function getRecentProjectFileHandle(projectId: string): Promise<FileSystemFileHandle | null> {
+  const database = await openDatabase()
+
+  if (!database) {
+    return null
+  }
+
+  return new Promise((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readonly')
+    const store = transaction.objectStore(STORE_NAME)
+    const request = store.get(getRecentProjectHandleKey(projectId))
+
+    request.onsuccess = () => {
+      resolve((request.result as FileSystemFileHandle | undefined) ?? null)
+    }
+    request.onerror = () => resolve(null)
+    transaction.oncomplete = () => database.close()
+  })
+}
+
+export async function setRecentProjectFileHandle(projectId: string, handle: FileSystemFileHandle) {
+  const database = await openDatabase()
+
+  if (!database) {
+    return
+  }
+
+  await new Promise<void>((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite')
+    transaction.objectStore(STORE_NAME).put(handle, getRecentProjectHandleKey(projectId))
+    transaction.oncomplete = () => {
+      database.close()
+      resolve()
+    }
+    transaction.onerror = () => {
+      database.close()
+      resolve()
+    }
+  })
+}
+
+export async function getRecentProjectDirectoryHandle(projectId: string): Promise<FileSystemDirectoryHandle | null> {
+  const database = await openDatabase()
+
+  if (!database) {
+    return null
+  }
+
+  return new Promise((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readonly')
+    const store = transaction.objectStore(STORE_NAME)
+    const request = store.get(getRecentProjectDirectoryHandleKey(projectId))
+
+    request.onsuccess = () => {
+      resolve((request.result as FileSystemDirectoryHandle | undefined) ?? null)
+    }
+    request.onerror = () => resolve(null)
+    transaction.oncomplete = () => database.close()
+  })
+}
+
+export async function setRecentProjectDirectoryHandle(projectId: string, handle: FileSystemDirectoryHandle) {
+  const database = await openDatabase()
+
+  if (!database) {
+    return
+  }
+
+  await new Promise<void>((resolve) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite')
+    transaction.objectStore(STORE_NAME).put(handle, getRecentProjectDirectoryHandleKey(projectId))
     transaction.oncomplete = () => {
       database.close()
       resolve()

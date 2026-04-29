@@ -9,9 +9,13 @@ lerna-debug.log*
 
 node_modules
 dist
+output
+.playwright-cli
 /.anytype-bridge.json
+/.minimax-bridge-assets
 dist-ssr
 *.local
+/({hello
 
 # Editor directories and files
 .vscode/*

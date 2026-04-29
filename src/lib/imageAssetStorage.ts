@@ -2,6 +2,7 @@ export type ImageAssetVariant = 'thumb' | 'medium' | 'full'
 
 export type StoredImageAssetRecord = {
   id: string
+  schemaVersion?: number
   mimeType: string
   naturalWidth: number
   naturalHeight: number
@@ -13,6 +14,7 @@ export type StoredImageAssetRecord = {
 const imageAssetDbName = 'role-flow-image-assets'
 const imageAssetStoreName = 'image-assets'
 const imageAssetDbVersion = 1
+const currentImageAssetSchemaVersion = 7
 
 const variantMaxSizes: Record<ImageAssetVariant, number> = {
   thumb: 480,
@@ -147,8 +149,475 @@ function getCanvasTargetSize(width: number, height: number, maxSize: number) {
   }
 }
 
-function renderVariantDataUrl(image: HTMLImageElement, mimeType: string, variant: ImageAssetVariant) {
-  const targetSize = getCanvasTargetSize(image.naturalWidth, image.naturalHeight, variantMaxSizes[variant])
+type CropBounds = {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+function getPixelOffset(width: number, x: number, y: number) {
+  return (y * width + x) * 4
+}
+
+function colorDistance(
+  data: Uint8ClampedArray,
+  width: number,
+  x: number,
+  y: number,
+  reference: { r: number; g: number; b: number; a: number },
+) {
+  const offset = getPixelOffset(width, x, y)
+  const r = data[offset]
+  const g = data[offset + 1]
+  const b = data[offset + 2]
+  const a = data[offset + 3]
+
+  return (
+    Math.abs(r - reference.r) +
+    Math.abs(g - reference.g) +
+    Math.abs(b - reference.b) +
+    Math.abs(a - reference.a)
+  )
+}
+
+function cornersShareBackground(data: Uint8ClampedArray, width: number, height: number) {
+  const samplePoints = [
+    { x: 0, y: 0 },
+    { x: width - 1, y: 0 },
+    { x: 0, y: height - 1 },
+    { x: width - 1, y: height - 1 },
+  ]
+  const cornerValues = samplePoints.map(({ x, y }) => {
+    const offset = getPixelOffset(width, x, y)
+    return {
+      r: data[offset],
+      g: data[offset + 1],
+      b: data[offset + 2],
+      a: data[offset + 3],
+    }
+  })
+
+  const reference = cornerValues[0]
+
+  if (reference.a < 235) {
+    return null
+  }
+
+  const consistent = cornerValues.every((value) => {
+    const delta =
+      Math.abs(value.r - reference.r) +
+      Math.abs(value.g - reference.g) +
+      Math.abs(value.b - reference.b) +
+      Math.abs(value.a - reference.a)
+    return delta <= 28
+  })
+
+  return consistent ? reference : null
+}
+
+function averageReferenceColor(
+  data: Uint8ClampedArray,
+  width: number,
+  points: Array<{ x: number; y: number }>,
+) {
+  if (points.length === 0) {
+    return null
+  }
+
+  let totalR = 0
+  let totalG = 0
+  let totalB = 0
+  let totalA = 0
+
+  for (const point of points) {
+    const offset = getPixelOffset(width, point.x, point.y)
+    totalR += data[offset]
+    totalG += data[offset + 1]
+    totalB += data[offset + 2]
+    totalA += data[offset + 3]
+  }
+
+  return {
+    r: Math.round(totalR / points.length),
+    g: Math.round(totalG / points.length),
+    b: Math.round(totalB / points.length),
+    a: Math.round(totalA / points.length),
+  }
+}
+
+function createHorizontalEdgeReference(
+  data: Uint8ClampedArray,
+  width: number,
+  y: number,
+  startX: number,
+  endX: number,
+) {
+  const sampleCount = Math.min(Math.max(8, endX - startX + 1), 32)
+  const points = Array.from({ length: sampleCount }, (_, index) => {
+    const ratio = sampleCount === 1 ? 0 : index / (sampleCount - 1)
+    const x = Math.round(startX + ratio * (endX - startX))
+    return { x, y }
+  })
+
+  return averageReferenceColor(data, width, points)
+}
+
+function createVerticalEdgeReference(
+  data: Uint8ClampedArray,
+  width: number,
+  x: number,
+  startY: number,
+  endY: number,
+) {
+  const sampleCount = Math.min(Math.max(8, endY - startY + 1), 32)
+  const points = Array.from({ length: sampleCount }, (_, index) => {
+    const ratio = sampleCount === 1 ? 0 : index / (sampleCount - 1)
+    const y = Math.round(startY + ratio * (endY - startY))
+    return { x, y }
+  })
+
+  return averageReferenceColor(data, width, points)
+}
+
+function detectEdgeBackgroundTrimBounds(
+  data: Uint8ClampedArray,
+  width: number,
+  baseBounds: CropBounds,
+) {
+  const rowTolerance = 112
+  const columnTolerance = 112
+
+  const rowMatchesReference = (y: number, reference: { r: number; g: number; b: number; a: number } | null) => {
+    if (!reference || reference.a < 210) {
+      return false
+    }
+
+    const sampleCount = Math.min(baseBounds.width, 40)
+    let mismatches = 0
+
+    for (let index = 0; index < sampleCount; index += 1) {
+      const ratio = sampleCount === 1 ? 0 : index / (sampleCount - 1)
+      const x = Math.round(baseBounds.x + ratio * (baseBounds.width - 1))
+
+      if (colorDistance(data, width, x, y, reference) > rowTolerance) {
+        mismatches += 1
+      }
+    }
+
+    return mismatches <= Math.max(2, Math.floor(sampleCount * 0.12))
+  }
+
+  const columnMatchesReference = (x: number, reference: { r: number; g: number; b: number; a: number } | null) => {
+    if (!reference || reference.a < 210) {
+      return false
+    }
+
+    const sampleCount = Math.min(baseBounds.height, 40)
+    let mismatches = 0
+
+    for (let index = 0; index < sampleCount; index += 1) {
+      const ratio = sampleCount === 1 ? 0 : index / (sampleCount - 1)
+      const y = Math.round(baseBounds.y + ratio * (baseBounds.height - 1))
+
+      if (colorDistance(data, width, x, y, reference) > columnTolerance) {
+        mismatches += 1
+      }
+    }
+
+    return mismatches <= Math.max(2, Math.floor(sampleCount * 0.12))
+  }
+
+  let left = baseBounds.x
+  let right = baseBounds.x + baseBounds.width - 1
+  let top = baseBounds.y
+  let bottom = baseBounds.y + baseBounds.height - 1
+
+  const topReference = createHorizontalEdgeReference(data, width, top, left, right)
+  const bottomReference = createHorizontalEdgeReference(data, width, bottom, left, right)
+  const leftReference = createVerticalEdgeReference(data, width, left, top, bottom)
+  const rightReference = createVerticalEdgeReference(data, width, right, top, bottom)
+
+  while (top < bottom && rowMatchesReference(top, topReference)) {
+    top += 1
+  }
+
+  while (bottom > top && rowMatchesReference(bottom, bottomReference)) {
+    bottom -= 1
+  }
+
+  while (left < right && columnMatchesReference(left, leftReference)) {
+    left += 1
+  }
+
+  while (right > left && columnMatchesReference(right, rightReference)) {
+    right -= 1
+  }
+
+  const trimmedWidth = right - left + 1
+  const trimmedHeight = bottom - top + 1
+
+  if (
+    left === baseBounds.x &&
+    right === baseBounds.x + baseBounds.width - 1 &&
+    top === baseBounds.y &&
+    bottom === baseBounds.y + baseBounds.height - 1
+  ) {
+    return null
+  }
+
+  if (trimmedWidth < baseBounds.width * 0.2 || trimmedHeight < baseBounds.height * 0.2) {
+    return null
+  }
+
+  return {
+    x: left,
+    y: top,
+    width: trimmedWidth,
+    height: trimmedHeight,
+  }
+}
+
+function detectUniformBorderTrimBounds(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  reference: { r: number; g: number; b: number; a: number },
+) {
+  const tolerance = 84
+
+  const rowMatchesBackground = (y: number) => {
+    const sampleCount = Math.min(width, 24)
+    let mismatches = 0
+
+    for (let index = 0; index < sampleCount; index += 1) {
+      const x = Math.round((index / Math.max(1, sampleCount - 1)) * (width - 1))
+      if (colorDistance(data, width, x, y, reference) > tolerance) {
+        mismatches += 1
+      }
+    }
+
+    return mismatches <= Math.max(3, Math.floor(sampleCount * 0.3))
+  }
+
+  const columnMatchesBackground = (x: number) => {
+    const sampleCount = Math.min(height, 24)
+    let mismatches = 0
+
+    for (let index = 0; index < sampleCount; index += 1) {
+      const y = Math.round((index / Math.max(1, sampleCount - 1)) * (height - 1))
+      if (colorDistance(data, width, x, y, reference) > tolerance) {
+        mismatches += 1
+      }
+    }
+
+    return mismatches <= Math.max(3, Math.floor(sampleCount * 0.3))
+  }
+
+  let left = 0
+  let right = width - 1
+  let top = 0
+  let bottom = height - 1
+
+  while (left < right && columnMatchesBackground(left)) {
+    left += 1
+  }
+
+  while (right > left && columnMatchesBackground(right)) {
+    right -= 1
+  }
+
+  while (top < bottom && rowMatchesBackground(top)) {
+    top += 1
+  }
+
+  while (bottom > top && rowMatchesBackground(bottom)) {
+    bottom -= 1
+  }
+
+  if (left === 0 && right === width - 1 && top === 0 && bottom === height - 1) {
+    return null
+  }
+
+  const trimmedWidth = right - left + 1
+  const trimmedHeight = bottom - top + 1
+
+  if (trimmedWidth < width * 0.18 || trimmedHeight < height * 0.18) {
+    return null
+  }
+
+  return {
+    x: left,
+    y: top,
+    width: trimmedWidth,
+    height: trimmedHeight,
+  }
+}
+
+function detectBackgroundContentBounds(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  reference: { r: number; g: number; b: number; a: number },
+) {
+  const tolerance = 78
+  const alphaThreshold = 18
+  let left = width
+  let right = -1
+  let top = height
+  let bottom = -1
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = getPixelOffset(width, x, y)
+      const alpha = data[offset + 3]
+
+      if (alpha <= alphaThreshold) {
+        continue
+      }
+
+      if (colorDistance(data, width, x, y, reference) <= tolerance) {
+        continue
+      }
+
+      if (x < left) {
+        left = x
+      }
+      if (x > right) {
+        right = x
+      }
+      if (y < top) {
+        top = y
+      }
+      if (y > bottom) {
+        bottom = y
+      }
+    }
+  }
+
+  if (right < left || bottom < top) {
+    return null
+  }
+
+  const padding = 6
+  const paddedLeft = Math.max(0, left - padding)
+  const paddedTop = Math.max(0, top - padding)
+  const paddedRight = Math.min(width - 1, right + padding)
+  const paddedBottom = Math.min(height - 1, bottom + padding)
+  const trimmedWidth = paddedRight - paddedLeft + 1
+  const trimmedHeight = paddedBottom - paddedTop + 1
+
+  if (
+    paddedLeft === 0 &&
+    paddedTop === 0 &&
+    paddedRight === width - 1 &&
+    paddedBottom === height - 1
+  ) {
+    return null
+  }
+
+  if (trimmedWidth < width * 0.18 || trimmedHeight < height * 0.18) {
+    return null
+  }
+
+  return {
+    x: paddedLeft,
+    y: paddedTop,
+    width: trimmedWidth,
+    height: trimmedHeight,
+  }
+}
+
+export function detectTransparentTrimBounds(image: HTMLImageElement): CropBounds | null {
+  const canvas = document.createElement('canvas')
+  canvas.width = image.naturalWidth
+  canvas.height = image.naturalHeight
+
+  const context = canvas.getContext('2d', { willReadFrequently: true })
+
+  if (!context) {
+    return null
+  }
+
+  context.drawImage(image, 0, 0)
+
+  const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height)
+  let left = width
+  let right = -1
+  let top = height
+  let bottom = -1
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const alpha = data[(y * width + x) * 4 + 3]
+
+      if (alpha <= 8) {
+        continue
+      }
+
+      if (x < left) {
+        left = x
+      }
+      if (x > right) {
+        right = x
+      }
+      if (y < top) {
+        top = y
+      }
+      if (y > bottom) {
+        bottom = y
+      }
+    }
+  }
+
+  const transparentBounds =
+    right >= 0 && bottom >= 0
+      ? {
+          x: left,
+          y: top,
+          width: right - left + 1,
+          height: bottom - top + 1,
+        }
+      : null
+
+  const baseBounds =
+    transparentBounds ??
+    (() => {
+      const sharedBackground = cornersShareBackground(data, width, height)
+
+      if (sharedBackground) {
+        return (
+          detectBackgroundContentBounds(data, width, height, sharedBackground) ??
+          detectUniformBorderTrimBounds(data, width, height, sharedBackground)
+        )
+      }
+
+      return {
+        x: 0,
+        y: 0,
+        width,
+        height,
+      }
+    })()
+
+  if (!baseBounds) {
+    return null
+  }
+
+  const edgeTrimBounds = detectEdgeBackgroundTrimBounds(data, width, baseBounds)
+
+  return edgeTrimBounds ?? baseBounds
+}
+
+function renderVariantDataUrl(
+  image: HTMLImageElement,
+  mimeType: string,
+  variant: ImageAssetVariant,
+  cropBounds?: CropBounds | null,
+) {
+  const sourceWidth = cropBounds?.width ?? image.naturalWidth
+  const sourceHeight = cropBounds?.height ?? image.naturalHeight
+  const targetSize = getCanvasTargetSize(sourceWidth, sourceHeight, variantMaxSizes[variant])
   const canvas = document.createElement('canvas')
   canvas.width = targetSize.width
   canvas.height = targetSize.height
@@ -161,7 +630,17 @@ function renderVariantDataUrl(image: HTMLImageElement, mimeType: string, variant
 
   context.imageSmoothingEnabled = true
   context.imageSmoothingQuality = variant === 'thumb' ? 'medium' : 'high'
-  context.drawImage(image, 0, 0, targetSize.width, targetSize.height)
+  context.drawImage(
+    image,
+    cropBounds?.x ?? 0,
+    cropBounds?.y ?? 0,
+    sourceWidth,
+    sourceHeight,
+    0,
+    0,
+    targetSize.width,
+    targetSize.height,
+  )
 
   const quality =
     mimeType === 'image/jpeg'
@@ -182,6 +661,7 @@ async function buildImageAssetRecord(sourceDataUrl: string, mimeType: string, pr
 
   return {
     id: preferredId ?? `asset-${crypto.randomUUID()}`,
+    schemaVersion: currentImageAssetSchemaVersion,
     mimeType: normalizedMimeType,
     naturalWidth: image.naturalWidth,
     naturalHeight: image.naturalHeight,
@@ -190,9 +670,28 @@ async function buildImageAssetRecord(sourceDataUrl: string, mimeType: string, pr
     variants: {
       thumb: renderVariantDataUrl(image, normalizedMimeType, 'thumb'),
       medium: renderVariantDataUrl(image, normalizedMimeType, 'medium'),
-      full: sourceDataUrl,
+      full: renderVariantDataUrl(image, normalizedMimeType, 'full'),
     },
   }
+}
+
+async function upgradeLegacyImageAssetRecord(record: StoredImageAssetRecord) {
+  if (record.schemaVersion === currentImageAssetSchemaVersion) {
+    return record
+  }
+
+  const sourceDataUrl = record.variants.full ?? record.variants.medium ?? record.variants.thumb
+  const rebuiltRecord = await buildImageAssetRecord(sourceDataUrl, record.mimeType, record.id)
+
+  return {
+    ...rebuiltRecord,
+    createdAt: record.createdAt,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export async function normalizeImageAssetRecord(record: StoredImageAssetRecord) {
+  return upgradeLegacyImageAssetRecord(record)
 }
 
 function requestToPromise<T>(request: IDBRequest<T>) {
@@ -225,7 +724,21 @@ export async function createImageAssetFromDataUrl(dataUrl: string, options?: { a
 }
 
 export async function getImageAsset(assetId: string) {
-  return withStore('readonly', async (store) => requestToPromise(store.get(assetId) as IDBRequest<StoredImageAssetRecord | undefined>))
+  const record = await withStore('readonly', async (store) =>
+    requestToPromise(store.get(assetId) as IDBRequest<StoredImageAssetRecord | undefined>),
+  )
+
+  if (!record) {
+    return undefined
+  }
+
+  const upgradedRecord = await upgradeLegacyImageAssetRecord(record)
+
+  if (upgradedRecord !== record) {
+    await saveImageAsset(upgradedRecord)
+  }
+
+  return upgradedRecord
 }
 
 export async function getImageAssets(assetIds: string[]) {
@@ -247,12 +760,16 @@ export async function getImageAssets(assetIds: string[]) {
 
 export async function importImageAssetBundle(records: StoredImageAssetRecord[]) {
   if (records.length === 0) {
-    return
+    return [] as StoredImageAssetRecord[]
   }
 
+  const normalizedRecords = await Promise.all(records.map((record) => normalizeImageAssetRecord(record)))
+
   await withStore('readwrite', async (store) => {
-    await Promise.all(records.map((record) => requestToPromise(store.put(record))))
+    await Promise.all(normalizedRecords.map((record) => requestToPromise(store.put(record))))
   })
+
+  return normalizedRecords
 }
 
 export async function exportImageAssetBundle(assetIds: string[]) {

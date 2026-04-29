@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useEffect, useEffectEvent, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Handle, NodeResizeControl, Position, ResizeControlVariant, type NodeProps } from 'reactflow'
+import { useVerifyNodeRenderDuringDrag } from './dragRenderVerification'
+import { useNodeVisualState } from './nodeVisualInteractionStore'
 
 export type NodeTone = 'mist' | 'stone' | 'slate' | 'smoke' | 'sage' | 'frost' | 'blush' | 'dusk'
 
@@ -50,7 +52,6 @@ export type EditableTextNodeData = {
   title: string
   contentHtml: string
   tone?: NodeTone
-  connectionHint?: boolean
   onTitleChange: (nextValue: string) => void
   onContentChange: (nextValue: string) => void
   onEditStart?: () => void
@@ -131,7 +132,8 @@ function moveCaretToEnd(contentElement: HTMLElement) {
   selection.addRange(range)
 }
 
-export function EditableTextNode({
+function EditableTextNodeComponent({
+  id,
   data,
   selected,
 }: NodeProps<EditableTextNodeData>) {
@@ -150,6 +152,8 @@ export function EditableTextNode({
     top: 0,
   })
   const [openColorMenu, setOpenColorMenu] = useState<ColorMenu>(null)
+  useVerifyNodeRenderDuringDrag(id, 'EditableTextNode')
+  const { connectionHint } = useNodeVisualState(id)
 
   useEffect(() => {
     const contentElement = contentRef.current
@@ -395,7 +399,7 @@ export function EditableTextNode({
   return (
     <div
       className={`editable-node editable-node--${data.tone ?? 'mist'}${
-        data.connectionHint ? ' editable-node--connection-target' : ''
+        connectionHint ? ' editable-node--connection-target' : ''
       }`}
       ref={nodeRef}
     >
@@ -572,3 +576,19 @@ export function EditableTextNode({
     </div>
   )
 }
+
+function areEditableTextNodePropsEqual(
+  prev: NodeProps<EditableTextNodeData>,
+  next: NodeProps<EditableTextNodeData>,
+) {
+  return (
+    prev.id === next.id &&
+    prev.selected === next.selected &&
+    prev.data.title === next.data.title &&
+    prev.data.contentHtml === next.data.contentHtml &&
+    prev.data.tone === next.data.tone &&
+    prev.data.readOnly === next.data.readOnly
+  )
+}
+
+export const EditableTextNode = memo(EditableTextNodeComponent, areEditableTextNodePropsEqual)

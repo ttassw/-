@@ -8,7 +8,8 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "anytype:bridge": "node scripts/anytype-bridge.mjs"
+    "anytype:bridge": "node scripts/anytype-bridge.mjs",
+    "minimax:bridge": "node scripts/minimax-bridge.mjs"
   },
   "dependencies": {
     "html-to-image": "^1.11.13",

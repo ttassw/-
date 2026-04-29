@@ -37,6 +37,16 @@ export type StoredVideoNodeData = {
   duration: number
 }
 
+export type StoredAudioNodeData = {
+  title: string
+  audioSrc?: string
+  voiceId?: string
+  voiceOrigin?: 'design' | 'clone' | 'synthesize'
+  description?: string
+  transcript?: string
+  duration?: number
+}
+
 export type StoredBoardNodeData = {
   title: string
   boardId: string
@@ -55,6 +65,7 @@ export type StoredNodeData =
   | StoredEditableNodeData
   | StoredImageNodeData
   | StoredVideoNodeData
+  | StoredAudioNodeData
   | StoredGroupNodeData
   | StoredBoardNodeData
 
@@ -99,9 +110,53 @@ export type StoredFlowFolder = {
   order: number
 }
 
+export type StoredFlowProjectBoardRecord = {
+  summary: StoredFlowSummary
+  document: StoredFlowDocument
+}
+
+export type StoredFlowProjectSnapshot = {
+  id: string
+  title: string
+  updatedAt: string
+  lastFlowId?: string
+  folders: StoredFlowFolder[]
+  boards: StoredFlowProjectBoardRecord[]
+}
+
 const DEFAULT_VIEWPORT: Viewport = { x: 0, y: 0, zoom: 1 }
+const imageNodeHeaderHeight = 42
+
+function fitStoredImageNodeSize(naturalWidth: number, naturalHeight: number) {
+  if (!naturalWidth || !naturalHeight) {
+    return { width: 320, height: 220 }
+  }
+
+  const aspectRatio = naturalWidth / naturalHeight
+  let width = Math.min(Math.max(naturalWidth * 0.22, 220), 520)
+  let height = width / aspectRatio
+
+  if (height > 420) {
+    height = 420
+    width = height * aspectRatio
+  }
+
+  return {
+    width: Math.round(width),
+    height: Math.round(height + imageNodeHeaderHeight),
+  }
+}
 
 const defaultFlowDocuments: Record<string, StoredFlowDocument> = {
+  'blank-canvas': {
+    id: 'blank-canvas',
+    title: '空白画板',
+    updatedAt: new Date().toISOString(),
+    canvasColor: 'mist',
+    viewport: { x: 0, y: 0, zoom: 1 },
+    nodes: [],
+    edges: [],
+  },
   'character-design-map': {
     id: 'character-design-map',
     title: '\u89d2\u8272\u6d41\u7a0b\u677f',
@@ -188,9 +243,105 @@ function getMetaStorageKey(id: string) {
 }
 
 const flowFoldersStorageKey = 'role-flow-folders'
+const currentProjectSnapshotStorageKey = 'role-flow-current-project'
+const reservedFlowDocumentIds = new Set(['project-info'])
+
+export function sanitizeStoredNodeHierarchy<T extends StoredNodeData | { label?: string; tone?: StoredEditableNodeData['tone'] }>(
+  nodes: Array<Node<T>>,
+): Array<Node<T>> {
+  const clonedNodes = nodes.map((node) => ({ ...node }))
+  const nodeMap = new Map(clonedNodes.map((node) => [node.id, node] as const))
+  const validParentCache = new Map<string, string | null>()
+  const depthCache = new Map<string, number>()
+
+  function resolveValidParentId(nodeId: string, trail = new Set<string>()): string | null {
+    if (validParentCache.has(nodeId)) {
+      return validParentCache.get(nodeId) ?? null
+    }
+
+    const node = nodeMap.get(nodeId)
+    const parentId = node?.parentNode
+
+    if (!node || !parentId || parentId === nodeId || trail.has(nodeId)) {
+      validParentCache.set(nodeId, null)
+      return null
+    }
+
+    const parentNode = nodeMap.get(parentId)
+
+    if (!parentNode || parentNode.type !== 'groupFrame') {
+      validParentCache.set(nodeId, null)
+      return null
+    }
+
+    const nextTrail = new Set(trail)
+    nextTrail.add(nodeId)
+
+    if (parentNode.parentNode) {
+      const resolvedAncestorParentId = resolveValidParentId(parentNode.id, nextTrail)
+
+      if (!resolvedAncestorParentId && parentNode.parentNode) {
+        validParentCache.set(nodeId, null)
+        return null
+      }
+    }
+
+    validParentCache.set(nodeId, parentId)
+    return parentId
+  }
+
+  function getNodeDepth(nodeId: string): number {
+    if (depthCache.has(nodeId)) {
+      return depthCache.get(nodeId) ?? 0
+    }
+
+    const parentId = resolveValidParentId(nodeId)
+    const depth = parentId ? getNodeDepth(parentId) + 1 : 0
+    depthCache.set(nodeId, depth)
+    return depth
+  }
+
+  const sanitizedNodes = clonedNodes.map((node) => {
+    const validParentId = resolveValidParentId(node.id)
+
+    if (node.parentNode && !validParentId) {
+      return {
+        ...node,
+        parentNode: undefined,
+        extent: undefined,
+        expandParent: undefined,
+        zIndex: undefined,
+      }
+    }
+
+    return node
+  })
+
+  return sanitizedNodes
+    .map((node, index) => ({
+      node,
+      index,
+      depth: getNodeDepth(node.id),
+    }))
+    .sort((left, right) => left.depth - right.depth || left.index - right.index)
+    .map((entry) => entry.node)
+}
 
 function getFlowIdFromStorageKey(storageKey: string) {
   return storageKey.startsWith('role-flow:') ? storageKey.slice('role-flow:'.length) : null
+}
+
+function isStoredFlowDocumentRecord(rawValue: string | null) {
+  if (!rawValue) {
+    return false
+  }
+
+  try {
+    const parsedValue = JSON.parse(rawValue) as Partial<StoredFlowDocument> | null
+    return !!parsedValue && Array.isArray(parsedValue.nodes) && Array.isArray(parsedValue.edges)
+  } catch {
+    return false
+  }
 }
 
 function readFlowMeta(id: string): StoredFlowMeta {
@@ -254,7 +405,7 @@ function normalizeFlowFolderOrders() {
 }
 
 function getAllKnownFlowIds() {
-  const flowIds = new Set(Object.keys(defaultFlowDocuments))
+  const flowIds = new Set<string>(Object.keys(defaultFlowDocuments))
 
   for (let index = 0; index < localStorage.length; index += 1) {
     const storageKey = localStorage.key(index)
@@ -265,7 +416,11 @@ function getAllKnownFlowIds() {
 
     const flowId = getFlowIdFromStorageKey(storageKey)
 
-    if (flowId) {
+    if (
+      flowId &&
+      !reservedFlowDocumentIds.has(flowId) &&
+      isStoredFlowDocumentRecord(localStorage.getItem(storageKey))
+    ) {
       flowIds.add(flowId)
     }
   }
@@ -460,12 +615,7 @@ export function readFlowDocument(id: string): StoredFlowDocument {
       return getDefaultFlowDocument(id)
     }
 
-    return {
-      id,
-      title: parsedDocument.title ?? getDefaultFlowDocument(id).title,
-      updatedAt: parsedDocument.updatedAt ?? new Date().toISOString(),
-      canvasColor: parsedDocument.canvasColor ?? getDefaultFlowDocument(id).canvasColor,
-      nodes: parsedDocument.nodes.map((node) => {
+      const normalizedNodes: Array<Node<StoredNodeData>> = parsedDocument.nodes.map((node): Node<StoredNodeData> => {
         if (node.type === 'groupFrame') {
           const groupData = node.data as Partial<StoredGroupNodeData>
 
@@ -478,38 +628,42 @@ export function readFlowDocument(id: string): StoredFlowDocument {
               expandedWidth: typeof groupData.expandedWidth === 'number' ? groupData.expandedWidth : undefined,
               expandedHeight: typeof groupData.expandedHeight === 'number' ? groupData.expandedHeight : undefined,
             },
-          }
+          } as Node<StoredNodeData>
         }
 
         if (node.type === 'imageNode') {
-          return {
-            ...node,
-            data: normalizeImageNodeData(node.data as Partial<StoredImageNodeData>),
-          }
+          return normalizeStoredImageNode(node) as Node<StoredNodeData>
         }
 
         if (node.type === 'videoNode') {
           return {
             ...node,
             data: normalizeVideoNodeData(node.data as Partial<StoredVideoNodeData>),
-          }
+          } as Node<StoredNodeData>
         }
 
         if (node.type === 'boardReference') {
           return {
             ...node,
             data: normalizeBoardNodeData(node.data as Partial<StoredBoardNodeData>),
-          }
+          } as Node<StoredNodeData>
         }
 
         return {
           ...node,
           data: normalizeEditableData(node.data as Partial<StoredEditableNodeData> & { label?: string }),
-        }
-      }),
-      edges: parsedDocument.edges as Edge[],
-      viewport: parsedDocument.viewport ?? DEFAULT_VIEWPORT,
-    }
+        } as Node<StoredNodeData>
+      })
+
+      return {
+        id,
+        title: parsedDocument.title ?? getDefaultFlowDocument(id).title,
+        updatedAt: parsedDocument.updatedAt ?? new Date().toISOString(),
+        canvasColor: parsedDocument.canvasColor ?? getDefaultFlowDocument(id).canvasColor,
+        nodes: sanitizeStoredNodeHierarchy(normalizedNodes),
+        edges: parsedDocument.edges as Edge[],
+        viewport: parsedDocument.viewport ?? DEFAULT_VIEWPORT,
+      }
   } catch {
     return getDefaultFlowDocument(id)
   }
@@ -528,53 +682,52 @@ export function parseFlowDocumentInput(id: string, input: unknown): StoredFlowDo
     return null
   }
 
+  const normalizedNodes: Array<Node<StoredNodeData>> = parsedDocument.nodes.map((node): Node<StoredNodeData> => {
+    if (node.type === 'groupFrame') {
+      const groupData = node.data as Partial<StoredGroupNodeData>
+
+      return {
+        ...node,
+        data: {
+          title: groupData.title || '\u65b0\u5efa\u5206\u7ec4',
+          fill: groupData.fill,
+          collapsed: groupData.collapsed ?? false,
+          expandedWidth: typeof groupData.expandedWidth === 'number' ? groupData.expandedWidth : undefined,
+          expandedHeight: typeof groupData.expandedHeight === 'number' ? groupData.expandedHeight : undefined,
+        },
+      } as Node<StoredNodeData>
+    }
+
+    if (node.type === 'imageNode') {
+      return normalizeStoredImageNode(node) as Node<StoredNodeData>
+    }
+
+    if (node.type === 'videoNode') {
+      return {
+        ...node,
+        data: normalizeVideoNodeData(node.data as Partial<StoredVideoNodeData>),
+      } as Node<StoredNodeData>
+    }
+
+    if (node.type === 'boardReference') {
+      return {
+        ...node,
+        data: normalizeBoardNodeData(node.data as Partial<StoredBoardNodeData>),
+      } as Node<StoredNodeData>
+    }
+
+    return {
+      ...node,
+      data: normalizeEditableData(node.data as Partial<StoredEditableNodeData> & { label?: string }),
+    } as Node<StoredNodeData>
+  })
+
   return {
     id,
     title: parsedDocument.title ?? getDefaultFlowDocument(id).title,
     updatedAt: parsedDocument.updatedAt ?? new Date().toISOString(),
     canvasColor: parsedDocument.canvasColor ?? getDefaultFlowDocument(id).canvasColor,
-    nodes: parsedDocument.nodes.map((node) => {
-      if (node.type === 'groupFrame') {
-        const groupData = node.data as Partial<StoredGroupNodeData>
-
-        return {
-          ...node,
-          data: {
-            title: groupData.title || '\u65b0\u5efa\u5206\u7ec4',
-            fill: groupData.fill,
-            collapsed: groupData.collapsed ?? false,
-            expandedWidth: typeof groupData.expandedWidth === 'number' ? groupData.expandedWidth : undefined,
-            expandedHeight: typeof groupData.expandedHeight === 'number' ? groupData.expandedHeight : undefined,
-          },
-        }
-      }
-
-      if (node.type === 'imageNode') {
-        return {
-          ...node,
-          data: normalizeImageNodeData(node.data as Partial<StoredImageNodeData>),
-        }
-      }
-
-      if (node.type === 'videoNode') {
-        return {
-          ...node,
-          data: normalizeVideoNodeData(node.data as Partial<StoredVideoNodeData>),
-        }
-      }
-
-      if (node.type === 'boardReference') {
-        return {
-          ...node,
-          data: normalizeBoardNodeData(node.data as Partial<StoredBoardNodeData>),
-        }
-      }
-
-      return {
-        ...node,
-        data: normalizeEditableData(node.data as Partial<StoredEditableNodeData> & { label?: string }),
-      }
-    }),
+    nodes: sanitizeStoredNodeHierarchy(normalizedNodes),
     edges: parsedDocument.edges as Edge[],
     viewport: parsedDocument.viewport ?? DEFAULT_VIEWPORT,
   }
@@ -725,4 +878,308 @@ export function createFlowDocument(id: string, title?: string) {
     order: getNextFlowOrder(),
   })
   return document
+}
+
+export function buildFlowProjectSnapshot(options?: {
+  projectId?: string
+  projectTitle?: string
+  lastFlowId?: string
+  currentDocument?: StoredFlowDocument
+  folders?: StoredFlowFolder[]
+  summaries?: StoredFlowSummary[]
+}): StoredFlowProjectSnapshot {
+  const folders = options?.folders ? [...options.folders] : listFlowFolders()
+  const summaries = options?.summaries ? [...options.summaries] : listFlowDocuments()
+  const boards = summaries.map((summary) => {
+    const document =
+      options?.currentDocument && options.currentDocument.id === summary.id
+        ? options.currentDocument
+        : readFlowDocument(summary.id)
+
+    return {
+      summary: {
+        ...summary,
+        title: document.title,
+        updatedAt: document.updatedAt,
+        canvasColor: document.canvasColor,
+        nodeCount: document.nodes.length,
+        edgeCount: document.edges.length,
+      },
+      document,
+    }
+  })
+
+  return {
+    id: options?.projectId?.trim() || 'role-flow-project',
+    title: options?.projectTitle?.trim() || '白板项目',
+    updatedAt: new Date().toISOString(),
+    lastFlowId: options?.lastFlowId,
+    folders,
+    boards,
+  }
+}
+
+function normalizeStoredImageNode(node: Node<StoredNodeData | { label?: string; tone?: StoredEditableNodeData['tone'] }>): Node<StoredImageNodeData> {
+  const data = normalizeImageNodeData(node.data as Partial<StoredImageNodeData>)
+  const fittedSize = fitStoredImageNodeSize(data.naturalWidth, data.naturalHeight)
+
+  return {
+    ...node,
+    width: fittedSize.width,
+    height: fittedSize.height,
+    style: {
+      ...node.style,
+      width: fittedSize.width,
+      height: fittedSize.height,
+    },
+    data,
+  } as Node<StoredImageNodeData>
+}
+
+export function parseFlowProjectSnapshotInput(input: unknown): StoredFlowProjectSnapshot | null {
+  if (!input || typeof input !== 'object') {
+    return null
+  }
+
+  const parsedSnapshot = input as Partial<StoredFlowProjectSnapshot>
+
+  if (!Array.isArray(parsedSnapshot.boards) || !Array.isArray(parsedSnapshot.folders)) {
+    return null
+  }
+
+  return {
+    id: typeof parsedSnapshot.id === 'string' && parsedSnapshot.id.trim().length > 0
+      ? parsedSnapshot.id.trim()
+      : 'role-flow-project',
+    title: typeof parsedSnapshot.title === 'string' && parsedSnapshot.title.trim().length > 0
+      ? parsedSnapshot.title.trim()
+      : '鐧芥澘椤圭洰',
+    updatedAt:
+      typeof parsedSnapshot.updatedAt === 'string' && parsedSnapshot.updatedAt.trim().length > 0
+        ? parsedSnapshot.updatedAt
+        : new Date().toISOString(),
+    lastFlowId:
+      typeof parsedSnapshot.lastFlowId === 'string' && parsedSnapshot.lastFlowId.trim().length > 0
+        ? parsedSnapshot.lastFlowId.trim()
+        : undefined,
+    folders: parsedSnapshot.folders
+      .map((folder, index) => ({
+        id: typeof folder?.id === 'string' && folder.id.trim().length > 0 ? folder.id.trim() : `folder-${index}`,
+        name:
+          typeof folder?.name === 'string' && folder.name.trim().length > 0
+            ? folder.name.trim()
+            : `鏂板缓鏂囦欢澶?${index + 1}`,
+        order: typeof folder?.order === 'number' ? folder.order : index,
+      }))
+      .sort((left, right) => left.order - right.order || left.name.localeCompare(right.name, 'zh-Hans-CN')),
+    boards: parsedSnapshot.boards
+      .filter((board): board is StoredFlowProjectBoardRecord => {
+        return !!board && typeof board === 'object' && !!board.summary && !!board.document
+      })
+      .map((board, index) => {
+        const flowId =
+          typeof board.document.id === 'string' && board.document.id.trim().length > 0
+            ? board.document.id.trim()
+            : typeof board.summary.id === 'string' && board.summary.id.trim().length > 0
+              ? board.summary.id.trim()
+              : `flow-${index}`
+        const document = parseFlowDocumentInput(flowId, board.document) ?? getDefaultFlowDocument(flowId)
+
+        return {
+          summary: {
+            id: flowId,
+            title: board.summary.title?.trim() || document.title,
+            updatedAt: board.summary.updatedAt || document.updatedAt,
+            pinned: !!board.summary.pinned,
+            order: typeof board.summary.order === 'number' ? board.summary.order : index,
+            folderId:
+              typeof board.summary.folderId === 'string' && board.summary.folderId.trim().length > 0
+                ? board.summary.folderId.trim()
+                : undefined,
+            canvasColor: board.summary.canvasColor ?? document.canvasColor,
+            nodeCount:
+              typeof board.summary.nodeCount === 'number' ? board.summary.nodeCount : document.nodes.length,
+            edgeCount:
+              typeof board.summary.edgeCount === 'number' ? board.summary.edgeCount : document.edges.length,
+            previewNodes: Array.isArray(board.summary.previewNodes) ? board.summary.previewNodes : [],
+          },
+          document,
+        }
+      })
+      .filter((board) => !reservedFlowDocumentIds.has(board.document.id))
+      .sort((left, right) => compareFlowSummaryOrder(left.summary, right.summary)),
+  }
+}
+
+function buildCompactCurrentProjectSnapshot(snapshot: StoredFlowProjectSnapshot): StoredFlowProjectSnapshot {
+  return {
+    ...snapshot,
+    boards: snapshot.boards.map((board) => ({
+      summary: {
+        ...board.summary,
+      },
+      document: {
+        id: board.summary.id,
+        title: board.summary.title,
+        updatedAt: board.summary.updatedAt || snapshot.updatedAt,
+        canvasColor: board.summary.canvasColor ?? board.document.canvasColor ?? 'mist',
+        nodes: [],
+        edges: [],
+        viewport: DEFAULT_VIEWPORT,
+      },
+    })),
+  }
+}
+
+export function readCurrentFlowProjectSnapshot(): StoredFlowProjectSnapshot | null {
+  const rawSnapshot = localStorage.getItem(currentProjectSnapshotStorageKey)
+
+  if (!rawSnapshot) {
+    return null
+  }
+
+  try {
+    return parseFlowProjectSnapshotInput(JSON.parse(rawSnapshot))
+    /*
+
+    return {
+      id: typeof parsedSnapshot.id === 'string' && parsedSnapshot.id.trim().length > 0
+        ? parsedSnapshot.id.trim()
+        : 'role-flow-project',
+      title: typeof parsedSnapshot.title === 'string' && parsedSnapshot.title.trim().length > 0
+        ? parsedSnapshot.title.trim()
+        : '白板项目',
+      updatedAt:
+        typeof parsedSnapshot.updatedAt === 'string' && parsedSnapshot.updatedAt.trim().length > 0
+          ? parsedSnapshot.updatedAt
+          : new Date().toISOString(),
+      lastFlowId:
+        typeof parsedSnapshot.lastFlowId === 'string' && parsedSnapshot.lastFlowId.trim().length > 0
+          ? parsedSnapshot.lastFlowId.trim()
+          : undefined,
+      folders: parsedSnapshot.folders
+        .map((folder, index) => ({
+          id: typeof folder?.id === 'string' && folder.id.trim().length > 0 ? folder.id.trim() : `folder-${index}`,
+          name:
+            typeof folder?.name === 'string' && folder.name.trim().length > 0
+              ? folder.name.trim()
+              : `新建文件夹 ${index + 1}`,
+          order: typeof folder?.order === 'number' ? folder.order : index,
+        }))
+        .sort((left, right) => left.order - right.order || left.name.localeCompare(right.name, 'zh-Hans-CN')),
+      boards: parsedSnapshot.boards
+        .filter((board): board is StoredFlowProjectBoardRecord => {
+          return !!board && typeof board === 'object' && !!board.summary && !!board.document
+        })
+        .map((board, index) => {
+          const flowId =
+            typeof board.document.id === 'string' && board.document.id.trim().length > 0
+              ? board.document.id.trim()
+              : typeof board.summary.id === 'string' && board.summary.id.trim().length > 0
+                ? board.summary.id.trim()
+                : `flow-${index}`
+          const document = parseFlowDocumentInput(flowId, board.document) ?? getDefaultFlowDocument(flowId)
+
+          return {
+            summary: {
+              id: flowId,
+              title: board.summary.title?.trim() || document.title,
+              updatedAt: board.summary.updatedAt || document.updatedAt,
+              pinned: !!board.summary.pinned,
+              order: typeof board.summary.order === 'number' ? board.summary.order : index,
+              folderId:
+                typeof board.summary.folderId === 'string' && board.summary.folderId.trim().length > 0
+                  ? board.summary.folderId.trim()
+                  : undefined,
+              canvasColor: board.summary.canvasColor ?? document.canvasColor,
+              nodeCount:
+                typeof board.summary.nodeCount === 'number' ? board.summary.nodeCount : document.nodes.length,
+              edgeCount:
+                typeof board.summary.edgeCount === 'number' ? board.summary.edgeCount : document.edges.length,
+              previewNodes: Array.isArray(board.summary.previewNodes) ? board.summary.previewNodes : [],
+            },
+            document,
+          }
+        })
+        .sort((left, right) => compareFlowSummaryOrder(left.summary, right.summary)),
+    }
+    */
+  } catch {
+    return null
+  }
+}
+
+export function writeCurrentFlowProjectSnapshot(snapshot: StoredFlowProjectSnapshot) {
+  try {
+    localStorage.setItem(currentProjectSnapshotStorageKey, JSON.stringify(snapshot))
+    return
+  } catch (error) {
+    const isQuotaExceeded =
+      error instanceof DOMException &&
+      (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED')
+
+    if (!isQuotaExceeded) {
+      return
+    }
+  }
+
+  try {
+    const compactSnapshot = buildCompactCurrentProjectSnapshot(snapshot)
+    localStorage.removeItem(currentProjectSnapshotStorageKey)
+    localStorage.setItem(currentProjectSnapshotStorageKey, JSON.stringify(compactSnapshot))
+  } catch {
+    localStorage.removeItem(currentProjectSnapshotStorageKey)
+  }
+}
+
+export function replaceFlowProjectSnapshot(snapshot: StoredFlowProjectSnapshot) {
+  const nextBoardIds = new Set(snapshot.boards.map((board) => board.document.id))
+
+  getAllKnownFlowIds().forEach((flowId) => {
+    if (!nextBoardIds.has(flowId)) {
+      deleteFlowDocument(flowId)
+    }
+  })
+
+  writeFlowFoldersToStorage(
+    [...snapshot.folders]
+      .map((folder, index) => ({
+        id: folder.id,
+        name: folder.name.trim() || `新建文件夹 ${index + 1}`,
+        order: typeof folder.order === 'number' ? folder.order : index,
+      }))
+      .sort((left, right) => left.order - right.order || left.name.localeCompare(right.name, 'zh-Hans-CN')),
+  )
+
+  snapshot.boards.forEach((board, index) => {
+    writeFlowDocument({
+      ...board.document,
+      updatedAt: board.document.updatedAt || snapshot.updatedAt || new Date().toISOString(),
+    })
+
+    writeFlowMeta(board.document.id, {
+      pinned: !!board.summary.pinned,
+      order: typeof board.summary.order === 'number' ? board.summary.order : index,
+      folderId: board.summary.folderId,
+    })
+  })
+
+  normalizeFlowOrders()
+  normalizeFlowFolderOrders()
+  writeCurrentFlowProjectSnapshot(
+    buildFlowProjectSnapshot({
+      projectId: snapshot.id,
+      projectTitle: snapshot.title,
+      lastFlowId: snapshot.lastFlowId,
+      folders: snapshot.folders,
+      summaries: snapshot.boards.map((board) => ({
+        ...board.summary,
+        title: board.document.title,
+        updatedAt: board.document.updatedAt || snapshot.updatedAt || new Date().toISOString(),
+        canvasColor: board.document.canvasColor,
+        nodeCount: board.document.nodes.length,
+        edgeCount: board.document.edges.length,
+      })),
+    }),
+  )
 }
